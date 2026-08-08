@@ -47,10 +47,17 @@ BASH = available_bash()
 class InstallerContractTests(unittest.TestCase):
     """Exercise both installers only against temporary host homes."""
 
-    def run_powershell(self, root: Path, *extra: str) -> subprocess.CompletedProcess[str]:
-        if POWERSHELL is None:
+    powershell_engine: str | None = None
+
+    @property
+    def active_powershell(self) -> str:
+        engine = self.powershell_engine or POWERSHELL
+        if engine is None:
             self.skipTest("PowerShell is unavailable")
-        return self.run_powershell_engine(POWERSHELL, root, *extra)
+        return engine
+
+    def run_powershell(self, root: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+        return self.run_powershell_engine(self.active_powershell, root, *extra)
 
     def run_powershell_engine(
         self, engine: str, root: Path, *extra: str, cwd: Path | None = None
@@ -78,11 +85,9 @@ class InstallerContractTests(unittest.TestCase):
     def run_powershell_without_source_root(
         self, root: Path, *extra: str
     ) -> subprocess.CompletedProcess[str]:
-        if POWERSHELL is None:
-            self.skipTest("PowerShell is unavailable")
         return subprocess.run(
             [
-                POWERSHELL,
+                self.active_powershell,
                 "-NoProfile",
                 "-File",
                 str(REPO / "install.ps1"),
@@ -139,47 +144,34 @@ class InstallerContractTests(unittest.TestCase):
 
     def test_every_available_powershell_engine_installs_and_backs_up(self) -> None:
         """An engine-specific path API must not block an otherwise valid isolated install."""
-        if not POWERSHELLS:
-            self.skipTest("PowerShell is unavailable")
         with tempfile.TemporaryDirectory() as tmp:
-            for engine in POWERSHELLS:
-                with self.subTest(engine=Path(engine).name):
-                    root = Path(tmp) / Path(engine).stem
-                    self.run_powershell_engine(engine, root)
-                    command = root / "claude" / "commands" / "ultra-loop.md"
-                    command.write_text("old command", encoding="utf-8")
-                    self.run_powershell_engine(engine, root)
-                    self.assert_installed(root)
-                    self.assertEqual(1, len(list(command.parent.glob("ultra-loop.md.backup-*"))))
+            root = Path(tmp) / Path(self.active_powershell).stem
+            self.run_powershell(root)
+            command = root / "claude" / "commands" / "ultra-loop.md"
+            command.write_text("old command", encoding="utf-8")
+            self.run_powershell(root)
+            self.assert_installed(root)
+            self.assertEqual(1, len(list(command.parent.glob("ultra-loop.md.backup-*"))))
 
     def test_powershell_relative_destination_uses_in_process_location(self) -> None:
         """A script invoked from a changed PowerShell location must ignore process cwd."""
-        if not POWERSHELLS:
-            self.skipTest("PowerShell is unavailable")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             other = root / "other"
             other.mkdir()
-            for engine in POWERSHELLS:
-                with self.subTest(engine=Path(engine).name):
-                    command = (
-                        f"Set-Location -LiteralPath '{root}'; & '{REPO / 'install.ps1'}' "
-                        f"-SourceRoot '{REPO}' -ClaudeConfigDir '.\\claude' -CodexHome '.\\codex'"
-                    )
-                    subprocess.run(
-                        [engine, "-NoProfile", "-Command", command],
-                        cwd=other,
-                        text=True,
-                        capture_output=True,
-                        check=True,
-                    )
-                    self.assertTrue((root / "claude" / "skills" / "ultra-loop" / "SKILL.md").is_file())
-                    self.assertFalse((other / "claude").exists())
+            command = (
+                f"Set-Location -LiteralPath '{root}'; & '{REPO / 'install.ps1'}' "
+                f"-SourceRoot '{REPO}' -ClaudeConfigDir '.\\claude' -CodexHome '.\\codex'"
+            )
+            subprocess.run(
+                [self.active_powershell, "-NoProfile", "-Command", command],
+                cwd=other, text=True, capture_output=True, check=True,
+            )
+            self.assertTrue((root / "claude" / "skills" / "ultra-loop" / "SKILL.md").is_file())
+            self.assertFalse((other / "claude").exists())
 
     def test_powershell_copy_failure_cleans_registered_stage(self) -> None:
         """A copy error after stage creation must not leave a partial stage behind."""
-        if not POWERSHELLS:
-            self.skipTest("PowerShell is unavailable")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             runner = root / "inject-copy-failure.ps1"
@@ -193,14 +185,12 @@ exit $LASTEXITCODE
                 ),
                 encoding="utf-8",
             )
-            for engine in POWERSHELLS:
-                with self.subTest(engine=Path(engine).name):
-                    completed = subprocess.run(
-                        [engine, "-NoProfile", "-File", str(runner)], text=True,
-                        capture_output=True, check=False,
-                    )
-                    self.assertNotEqual(0, completed.returncode)
-                    self.assertFalse(list(root.rglob(".ultra-loop.stage-*")))
+            completed = subprocess.run(
+                [self.active_powershell, "-NoProfile", "-File", str(runner)], text=True,
+                capture_output=True, check=False,
+            )
+            self.assertNotEqual(0, completed.returncode)
+            self.assertFalse(list(root.rglob(".ultra-loop.stage-*")))
 
     def test_powershell_dry_run_makes_no_changes(self) -> None:
         """A mistaken mutation in preview mode creates a temporary host directory."""
@@ -277,13 +267,11 @@ exit $LASTEXITCODE
 
     def test_powershell_resolves_relative_destination_overrides(self) -> None:
         """Relative destinations must resolve from the caller's FileSystem location."""
-        if POWERSHELL is None:
-            self.skipTest("PowerShell is unavailable")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             subprocess.run(
                 [
-                    POWERSHELL,
+                    self.active_powershell,
                     "-NoProfile",
                     "-File",
                     str(REPO / "install.ps1"),
@@ -300,6 +288,24 @@ exit $LASTEXITCODE
                 check=True,
             )
             self.assert_installed(root)
+
+    def test_powershell_rejects_ambiguous_root_and_drive_relative_destinations(self) -> None:
+        """Root-relative and drive-relative paths have no unambiguous host-root contract."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            drive_relative = f"{root.drive}relative-ultra-loop"
+            for destination in ("\\ultra-loop-review", drive_relative):
+                with self.subTest(destination=destination):
+                    completed = subprocess.run(
+                        [
+                            self.active_powershell, "-NoProfile", "-File", str(REPO / "install.ps1"),
+                            "-SourceRoot", str(REPO), "-ClaudeConfigDir", destination,
+                            "-CodexHome", str(root / "codex"), "-DryRun",
+                        ],
+                        text=True, capture_output=True, check=False,
+                    )
+                    self.assertNotEqual(0, completed.returncode)
+                    self.assertIn("ambiguous", completed.stderr + completed.stdout)
 
     def test_powershell_preserves_neighboring_skill(self) -> None:
         """A broad cleanup of the skills directory would delete an unrelated skill."""
@@ -321,8 +327,6 @@ exit $LASTEXITCODE
 
     def test_powershell_rolls_back_failed_promotion_and_cleans_stages(self) -> None:
         """A promotion failure after backups must restore all old targets and leave no stages."""
-        if POWERSHELL is None:
-            self.skipTest("PowerShell is unavailable")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self.run_powershell(root)
@@ -352,7 +356,7 @@ exit $LASTEXITCODE
                 encoding="utf-8",
             )
             completed = subprocess.run(
-                [POWERSHELL, "-NoProfile", "-File", str(runner)],
+                [self.active_powershell, "-NoProfile", "-File", str(runner)],
                 text=True,
                 capture_output=True,
                 check=False,
@@ -361,8 +365,8 @@ exit $LASTEXITCODE
             self.assertEqual("old claude", claude_skill.read_text(encoding="utf-8"))
             self.assertEqual("old codex", codex_skill.read_text(encoding="utf-8"))
             self.assertEqual("old command", command.read_text(encoding="utf-8"))
-            self.assertFalse(list(root.rglob(".ultra-loop.stage-*")))
-            self.assertFalse(list(root.rglob(".ultra-loop.command.stage-*")))
+            self.assertFalse(list(root.rglob(".ultra-loop.stage.*")))
+            self.assertFalse(list(root.rglob(".ultra-loop.command.stage.*")))
 
     def test_powershell_rejects_incomplete_source(self) -> None:
         """A source missing the required skill files must not produce an installation."""
@@ -370,11 +374,9 @@ exit $LASTEXITCODE
             root = Path(tmp)
             source = root / "source"
             source.mkdir()
-            if POWERSHELL is None:
-                self.skipTest("PowerShell is unavailable")
             completed = subprocess.run(
                 [
-                    POWERSHELL,
+                    self.active_powershell,
                     "-NoProfile",
                     "-File",
                     str(REPO / "install.ps1"),
@@ -532,8 +534,8 @@ exit $LASTEXITCODE
                 text=True, capture_output=True, check=False, env=environment,
             )
             self.assertEqual(89, completed.returncode)
-            self.assertFalse(list(root.rglob(".ultra-loop.stage-*")))
-            self.assertFalse(list(root.rglob(".ultra-loop.command.stage-*")))
+            self.assertFalse(list(root.rglob(".ultra-loop.stage.*")))
+            self.assertFalse(list(root.rglob(".ultra-loop.command.stage.*")))
 
     def test_bash_rolls_back_failed_promotion_and_cleans_stages(self) -> None:
         """A later Bash promotion failure must restore old skills and command exactly."""
@@ -573,7 +575,29 @@ exit $LASTEXITCODE
             self.assertEqual("old claude", (root / "claude/skills/ultra-loop/sentinel.txt").read_text(encoding="utf-8"))
             self.assertEqual("old codex", (root / "codex/skills/ultra-loop/sentinel.txt").read_text(encoding="utf-8"))
             self.assertEqual("old command", (root / "claude/commands/ultra-loop.md").read_text(encoding="utf-8"))
-            self.assertFalse(list(root.rglob(".ultra-loop.stage-*")))
+            self.assertFalse(list(root.rglob(".ultra-loop.stage.*")))
+            self.assertFalse(list(root.rglob(".ultra-loop.command.stage.*")))
+
+
+def load_tests(
+    loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: str | None
+) -> unittest.TestSuite:
+    """Run each behavioral PowerShell test once per locally installed engine."""
+    del tests, pattern
+    method_names = loader.getTestCaseNames(InstallerContractTests)
+    powershell_tests = [name for name in method_names if "powershell" in name]
+    bash_tests = [name for name in method_names if name.startswith("test_bash_")]
+    suite = unittest.TestSuite()
+    engines = POWERSHELLS or (None,)
+    for engine in engines:
+        test_case = type(
+            f"InstallerContractTests_{Path(engine).stem if engine else 'unavailable'}",
+            (InstallerContractTests,),
+            {"powershell_engine": engine},
+        )
+        suite.addTests(test_case(name) for name in powershell_tests)
+    suite.addTests(InstallerContractTests(name) for name in bash_tests)
+    return suite
 
 
 if __name__ == "__main__":

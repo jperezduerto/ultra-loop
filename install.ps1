@@ -1,6 +1,6 @@
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [string]$SourceRoot = $PSScriptRoot,
+    [string]$SourceRoot,
     [string]$ClaudeConfigDir = (Join-Path $HOME ".claude"),
     [string]$CodexHome = $(if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME ".codex" }),
     [switch]$DryRun
@@ -26,6 +26,13 @@ function Resolve-FileSystemTargetPath {
     $location = Get-Location
     if ($Path -match '^[^:]+::') {
         throw "Destination must use a FileSystem path: $Path"
+    }
+    $separator = [string][char]92
+    if (($Path.StartsWith($separator) -and -not $Path.StartsWith($separator + $separator)) -or $Path.StartsWith("/")) {
+        throw "Destination path is ambiguous root-relative: $Path"
+    }
+    if ($Path -match '^[A-Za-z]:[^\\/]') {
+        throw "Destination path is ambiguous drive-relative: $Path"
     }
     $isRooted = [System.IO.Path]::IsPathRooted($Path)
     if (-not $isRooted -and $location.Provider.Name -ne "FileSystem") {
@@ -127,6 +134,9 @@ function Restore-Promotions {
     }
 }
 
+if ([string]::IsNullOrWhiteSpace($SourceRoot)) {
+    $SourceRoot = $PSScriptRoot
+}
 $sourceRootPath = Resolve-ExistingFileSystemDirectory -Path $SourceRoot
 $skillSource = Join-Path $sourceRootPath "skills/ultra-loop"
 $commandSource = Join-Path $sourceRootPath "commands/ultra-loop.md"
