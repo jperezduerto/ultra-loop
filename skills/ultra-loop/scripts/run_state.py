@@ -106,6 +106,8 @@ def transition_run(
 ) -> dict[str, object]:
     """Validate and atomically record one permitted lifecycle transition."""
     status = load_status(run_dir)
+    if not isinstance(status, dict):
+        raise ValueError("status must be a JSON object")
     current_state = status.get("state")
     if not isinstance(current_state, str):
         raise ValueError("status has no valid current state")
@@ -151,6 +153,19 @@ def validate_run(run_dir: Path) -> list[str]:
         for field in ("task", "runtime", "models", "created_at"):
             if field not in manifest:
                 errors.append(f"manifest missing required field: {field}")
+        if "task" in manifest and (
+            not isinstance(manifest["task"], str) or not manifest["task"].strip()
+        ):
+            errors.append("manifest task must be a non-empty string")
+        if "runtime" in manifest and (
+            not isinstance(manifest["runtime"], str)
+            or manifest["runtime"] not in {"codex", "claude"}
+        ):
+            errors.append("manifest runtime must be codex or claude")
+        if "models" in manifest and not isinstance(manifest["models"], dict):
+            errors.append("manifest models must be a JSON object")
+        if "created_at" in manifest and not _is_utc_iso8601(manifest["created_at"]):
+            errors.append("manifest created_at must be a UTC ISO-8601 string")
     elif manifest is not None:
         errors.append("manifest is not a JSON object")
 
@@ -161,7 +176,7 @@ def validate_run(run_dir: Path) -> list[str]:
         return errors
     state = status.get("state")
     history = status.get("history")
-    if state not in TRANSITIONS:
+    if not isinstance(state, str) or state not in TRANSITIONS:
         errors.append("status has an unknown current state")
     if not isinstance(history, list):
         errors.append("status has no valid transition history")
@@ -175,9 +190,16 @@ def validate_run(run_dir: Path) -> list[str]:
             continue
         source = entry.get("from")
         destination = entry.get("to")
-        if source != previous:
+        valid_source = isinstance(source, str) and source in TRANSITIONS
+        if not valid_source:
+            errors.append(f"{label} has an invalid source state")
+        elif source != previous:
             errors.append(f"{label} does not continue from {previous}")
-        if not isinstance(destination, str) or destination not in TRANSITIONS.get(source, set()):
+        if (
+            not isinstance(destination, str)
+            or not valid_source
+            or destination not in TRANSITIONS[source]
+        ):
             errors.append(f"{label} has an invalid transition")
         if not isinstance(entry.get("reason"), str) or not entry["reason"]:
             errors.append(f"{label} has no reason")
@@ -190,6 +212,16 @@ def validate_run(run_dir: Path) -> list[str]:
     if isinstance(state, str) and state != previous:
         errors.append("status state does not match the final history transition")
     return errors
+
+
+def _is_utc_iso8601(value: object) -> bool:
+    if not isinstance(value, str) or not value.endswith("Z"):
+        return False
+    try:
+        parsed = datetime.fromisoformat(f"{value[:-1]}+00:00")
+    except ValueError:
+        return False
+    return parsed.utcoffset() == timezone.utc.utcoffset(parsed)
 
 
 def _load_json_for_validation(

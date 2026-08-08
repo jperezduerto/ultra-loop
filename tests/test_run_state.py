@@ -77,17 +77,73 @@ class RunStateTransitionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "terminal"):
             transition_run(run, "REVISING", "reopen")
 
+    def test_non_object_status_is_rejected(self) -> None:
+        run = self.make_run()
+        (run / "status.json").write_text("[]\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "status must be a JSON object"):
+            transition_run(run, "INTERROGATING", "recover corrupt status")
+
 
 class RunStateValidationTests(unittest.TestCase):
+    def make_run(self, root: Path) -> Path:
+        return create_run(root, "Validate run", "codex", {"lead": "lead"})
+
+    def test_validate_run_diagnoses_unhashable_history_sources(self) -> None:
+        for source in ([], {}):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as tmp:
+                run = self.make_run(Path(tmp))
+                status = {
+                    "history": [
+                        {
+                            "at": "2026-08-08T12:00:00Z",
+                            "from": source,
+                            "reason": "corrupt recovery fixture",
+                            "to": "INTERROGATING",
+                        }
+                    ],
+                    "state": "INTERROGATING",
+                }
+                (run / "status.json").write_text(
+                    json.dumps(status), encoding="utf-8"
+                )
+                self.assertIn(
+                    "history entry 0 has an invalid source state",
+                    validate_run(run),
+                )
+
+    def test_validate_run_diagnoses_unhashable_current_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self.make_run(Path(tmp))
+            (run / "status.json").write_text(
+                '{"history": [], "state": []}\n', encoding="utf-8"
+            )
+            self.assertIn("status has an unknown current state", validate_run(run))
+
+    def test_validate_run_rejects_invalid_manifest_field_shapes(self) -> None:
+        cases = {
+            "task": ([], "manifest task must be a non-empty string"),
+            "runtime": ([], "manifest runtime must be codex or claude"),
+            "models": ([], "manifest models must be a JSON object"),
+            "created_at": ([], "manifest created_at must be a UTC ISO-8601 string"),
+        }
+        for field, (value, expected) in cases.items():
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp:
+                run = self.make_run(Path(tmp))
+                manifest_path = run / "manifest.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                manifest[field] = value
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                self.assertIn(expected, validate_run(run))
+
     def test_validate_run_rejects_non_object_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            run = create_run(Path(tmp), "Validate run", "codex", {"lead": "lead"})
+            run = self.make_run(Path(tmp))
             (run / "manifest.json").write_text("[]\n", encoding="utf-8")
             self.assertEqual(validate_run(run), ["manifest is not a JSON object"])
 
     def test_validate_run_reports_missing_required_artifact(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            run = create_run(Path(tmp), "Validate run", "codex", {"lead": "lead"})
+            run = self.make_run(Path(tmp))
             (run / "plan.md").unlink()
             self.assertEqual(validate_run(run), ["missing required artifact: plan.md"])
 
