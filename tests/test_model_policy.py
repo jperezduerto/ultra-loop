@@ -62,6 +62,12 @@ class ModelPolicyFallbackTests(unittest.TestCase):
         self.assertEqual(result["worker"], "host-default")
         self.assertIs(result["uncertainty"], True)
         self.assertIn("no available capable model", result["fallbacks"])
+        self.assertEqual(
+            result["lead_reason"], "unverified Claude host default fallback"
+        )
+        self.assertEqual(
+            result["worker_reason"], "unverified Claude host default fallback"
+        )
 
 
 class ModelPolicyCliTests(unittest.TestCase):
