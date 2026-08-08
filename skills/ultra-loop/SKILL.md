@@ -23,9 +23,9 @@ Follow these steps in order:
 3. Create durable state with the [run-state helper](scripts/run_state.py), passing the model payload. Record every later transition only after its artifact exists.
 4. Spawn the lead interrogator in a separate context. Require the [role contract](references/roles.md) and the `Requirements Specification` in [schemas](references/schemas.md).
 5. After the requirements are versioned and `Remaining unknowns` is empty, spawn the lead orchestrator. Require an `Implementation Plan` or a `Clarification Packet`, never an invented dependency.
-6. Whenever planning exposes missing input, return the clarification packet to the interrogator and repeat interrogation, specification, and planning until the dependency is resolved or concretely blocked.
-7. Execute the dependency graph with bounded workers and fresh-context independent critics. Enforce disjoint ownership, serialize shared writes, and follow the [protocol](references/protocol.md).
-8. Integrate only artifacts with a current `APPROVE` verdict. Any artifact or evidence change invalidates its approval and requires a new critic inspection.
+6. Whenever planning exposes missing input, use the supervisor relay to return the clarification packet to the interrogator. If a user answer is needed, the supervisor persists and surfaces the question, records the answer provenance, returns it to the interrogator, and reactivates the orchestrator after requirements are versioned. Repeat until resolved or concretely blocked.
+7. Execute the dependency graph with bounded workers and fresh-context independent critics. Enforce disjoint ownership, serialize shared writes, and follow the [protocol](references/protocol.md). For every new artifact or evidence version, spawn a new fresh critic context; never continue or reuse the prior critic context.
+8. Integrate only artifacts with a current `APPROVE` verdict. An approval covers one exact artifact and evidence version; any change invalidates it and requires a newly spawned critic.
 9. Verify every requirement, acceptance gate, integrated artifact, cleanup obligation, and evidence record end to end. An unavailable required check is an incomplete gate or blocker, not an approval-like state.
 10. Emit a `Final Verification` whose terminal verdict is exactly `VERIFIED` or `BLOCKED`, with raw evidence or concrete blocker evidence.
 

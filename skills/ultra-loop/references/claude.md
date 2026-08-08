@@ -15,4 +15,8 @@ Use the Agent/Task capabilities and concurrency controls exposed by the current 
 - Use the host's Agent/Task continuation mechanism only to continue the same role; use a new context when independence is required.
 - If independent contexts are unavailable, stop `BLOCKED` with a setup diagnostic.
 
+## Clarification relay
+
+The Claude supervisor persists the interrogator's question packet and `CLARIFYING` transition, surfaces the question in the user-facing session, waits for the user's answer, records answer provenance, sends the recorded answer to the interrogator through the host's Agent/Task continuation capability, and reactivates the orchestrator only after receiving the new requirements version. Spawned Claude agents never attempt to ask the user directly. Repeat the relay for later planning gaps.
+
 Respect Claude's permission mode, tool allowlists, sandbox, repository instructions, and authorization boundaries. Ask for required permission or expanded authority through the host workflow; never bypass it in a subagent.

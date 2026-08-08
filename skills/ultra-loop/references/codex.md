@@ -17,4 +17,8 @@ Build model candidates only from model identifiers explicitly listed by the curr
 - Use the live messaging and waiting operations to route clarification packets, assignments, revisions, and verdicts. Do not busy-poll or exceed host wait limits.
 - If the runtime cannot create an independent critic while retaining supervision, stop `BLOCKED` with the capability evidence.
 
-Respect Codex filesystem scope, approval policy, authorization boundary, and any repository instructions. Surface a required approval or authority expansion to the user; never route around it through another agent.
+## Clarification relay
+
+The Codex supervisor persists the interrogator's question packet and `CLARIFYING` transition, surfaces the question in the user-facing thread, waits for the user's answer, records answer provenance, sends the recorded answer to the interrogator through an exposed messaging operation, and reactivates the orchestrator only after receiving the new requirements version. Spawned Codex agents never attempt to ask the user directly. Repeat the relay for later planning gaps.
+
+Respect Codex filesystem scope, sandbox, permission and approval policy, authorization boundary, and any repository instructions. Surface a required approval or authority expansion to the user; never route around it through another agent.
