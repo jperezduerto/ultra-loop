@@ -1,0 +1,6 @@
+interface:
+  display_name: "Ultra Loop"
+  short_description: "Verified multi-agent orchestration loop"
+  default_prompt: "Use $ultra-loop to fully specify, plan, execute, criticize, and verify this task."
+policy:
+  allow_implicit_invocation: false
