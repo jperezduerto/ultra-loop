@@ -22,9 +22,9 @@ def select_models(
     fallbacks: list[str] = []
 
     if not candidates:
-        return _fallback(runtime, ["runtime exposed no model inventory"])
+        return _empty_inventory_fallback(runtime)
     if not eligible:
-        return _fallback(runtime, ["no available capable model"])
+        return _host_default_fallback(["no available capable model"])
 
     lead = _select_role("lead", eligible, overrides, fallbacks)
     worker = _select_role("worker", eligible, overrides, fallbacks)
@@ -89,7 +89,8 @@ def _reason(role: str, candidate: Candidate, overrides: dict[str, str] | None) -
     return f"{identifier} has the lowest cost rank among available capable models"
 
 
-def _fallback(runtime: str, fallbacks: list[str]) -> dict[str, object]:
+def _empty_inventory_fallback(runtime: str) -> dict[str, object]:
+    fallbacks = ["runtime exposed no model inventory"]
     if runtime == "claude":
         return {
             "lead": "opus",
@@ -99,6 +100,10 @@ def _fallback(runtime: str, fallbacks: list[str]) -> dict[str, object]:
             "fallbacks": fallbacks,
             "uncertainty": True,
         }
+    return _host_default_fallback(fallbacks)
+
+
+def _host_default_fallback(fallbacks: list[str]) -> dict[str, object]:
     return {
         "lead": "host-default",
         "worker": "host-default",

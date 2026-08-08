@@ -53,6 +53,16 @@ class ModelPolicyFallbackTests(unittest.TestCase):
         self.assertEqual(result["lead"], "host-default")
         self.assertIn("no available capable model", result["fallbacks"])
 
+    def test_claude_known_ineligible_inventory_uses_host_default(self) -> None:
+        result = select_models(
+            "claude",
+            [{"id": "text-only", "available": True, "capabilities": ["text"]}],
+        )
+        self.assertEqual(result["lead"], "host-default")
+        self.assertEqual(result["worker"], "host-default")
+        self.assertIs(result["uncertainty"], True)
+        self.assertIn("no available capable model", result["fallbacks"])
+
 
 class ModelPolicyCliTests(unittest.TestCase):
     def test_select_command_prints_selection_as_json(self) -> None:
