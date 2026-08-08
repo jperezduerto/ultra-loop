@@ -1,0 +1,102 @@
+# Ultra Loop
+
+Ultra Loop is a portable skill for running complex work through a durable, multi-agent protocol. It keeps requirements discovery, planning, implementation, independent criticism, and final verification separate so a task closes only when the evidence supports it.
+
+## Why it exists
+
+Complex work often fails at the handoffs: an incomplete request becomes an invented plan, a worker reviews its own result, or a reassuring summary is mistaken for proof. Ultra Loop makes those handoffs explicit and persists enough state to resume a run honestly.
+
+It adds verified completion, interrogation, planning clarification, durable state, capability-aware roles, and independent critic gates. It is not a promise that every task can complete: a missing capability, permission, input, or check is reported as a blocker.
+
+## How the loop works
+
+1. The **Interrogator** turns the request into a versioned requirements specification and identifies remaining unknowns.
+2. The **Orchestrator** creates a dependency-aware implementation plan or returns a clarification packet; it does not invent missing inputs.
+3. Workers execute disjoint assignments. A fresh, independent **Critic** reviews each artifact and its evidence. Workers cannot approve their own work.
+4. The supervisor integrates only currently approved artifact/evidence versions, then performs final verification.
+
+The terminal verdict is exactly `VERIFIED` when every required gate has direct evidence, or `BLOCKED` when a required gate cannot be completed. Neither a partial test run nor an unavailable check is an approval.
+
+## Install on Windows
+
+Clone this repository, then use PowerShell from its root. The dry run validates the source layout and prints the destinations without copying anything:
+
+```powershell
+.\install.ps1 -SourceRoot $PWD -DryRun
+```
+
+To install, run:
+
+```powershell
+.\install.ps1 -SourceRoot $PWD
+```
+
+The installer stages and validates each copy, installs the Claude command and skill plus the Codex skill, and creates timestamped backups before replacing an existing installation. You can choose isolated or non-default locations with `-ClaudeConfigDir` and `-CodexHome`; use `-WhatIf` to have PowerShell preview the actual install action.
+
+## Install on macOS/Linux
+
+From the repository root, first preview the destinations:
+
+```bash
+./install.sh --source-root "$PWD" --dry-run
+```
+
+Then install:
+
+```bash
+./install.sh --source-root "$PWD"
+```
+
+Use `--claude-dir PATH` and `--codex-dir PATH` to select non-default host homes. The installer stages and validates content before promotion, and backs up an existing destination before replacement.
+
+## Use on Claude Code
+
+After installation, invoke the Claude command explicitly:
+
+```text
+/ultra-loop <task>
+```
+
+Claude Code uses the installed command shim and the skill at `~/.claude/skills/ultra-loop/`. The command is deliberately explicit: do not assume that ordinary conversation has activated the protocol.
+
+## Use on Codex
+
+After installation, invoke the Codex skill explicitly:
+
+```text
+$ultra-loop <task>
+```
+
+Codex loads the skill from `$CODEX_HOME/skills/ultra-loop/` (or `~/.codex/skills/ultra-loop/` when `CODEX_HOME` is unset). Codex does not use the Claude `/ultra-loop` command shim.
+
+## Model selection
+
+Ultra Loop uses the host-visible model inventory as the authority. It selects only exposed exact identifiers, records requested and selected models, fallbacks, rationales, and uncertainty, and never claims that a hidden or rolling alias is a confirmed model. If an appropriate model or required agent capability is unavailable, the run must end `BLOCKED` with a setup diagnostic.
+
+## Durable runs and resumption
+
+Run state is private and durable under `.ultra-loop/runs/`, with each run retaining its manifest, requirements, plans, task ledgers, artifacts, evidence, critic verdicts, and state transitions. Resume only after validating the manifest, artifact versions, ownership, approval coverage, and the last complete transition. Keep `.ultra-loop/runs/` out of source control unless you have explicitly approved publication of suitably derived material.
+
+## Privacy and safety
+
+Ultra Loop follows the host's authorization, permission, sandbox, and approval boundaries; it never bypasses them. Run artifacts remain private by default. Do not place credentials, tokens, private keys, browser profiles, credential-manager data, or unrelated personal data in run artifacts. Treat summaries as navigation rather than proof, and publish only reviewed, derived material with sensitive information removed.
+
+## Limitations
+
+Ultra Loop requires a host that can create multiple independent agent contexts and a fresh critic context separate from each worker. It cannot manufacture unavailable tools, permissions, connectivity, models, user answers, or verification evidence. Model identifiers and runtime capabilities vary by host and may change. Long-running work can be resumed only from complete, internally consistent durable state; otherwise it is `BLOCKED` until the missing evidence or setup condition is resolved.
+
+## Development and tests
+
+Run the public-package checks from the repository root:
+
+```powershell
+python -m unittest discover -s tests -v
+bash -n install.sh
+& powershell.exe -NoProfile -Command '[void][scriptblock]::Create((Get-Content -Raw ./install.ps1))'
+```
+
+The test suite exercises the installers only against temporary host homes. Do not run an installer against your real configuration while testing.
+
+## Credits and license
+
+Ultra Loop is licensed under the [MIT License](LICENSE). It was inspired by [Gauntlet Loop](https://github.com/duolahypercho/gauntlet-loop); this project credits that upstream only for inspiration and any adapted wording actually present here. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the preserved upstream notice.

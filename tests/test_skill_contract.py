@@ -55,6 +55,87 @@ def _frontmatter(text: str) -> tuple[dict[str, str], str]:
 
 
 class SkillContractTests(unittest.TestCase):
+    def test_public_package_documents_supported_hosts_and_safety_contracts(self) -> None:
+        """Removing an advertised host, privacy guard, or terminal verdict misleads users."""
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        _assert_contains_in_order(
+            self,
+            readme,
+            (
+                "Ultra Loop",
+                "Why it exists",
+                "How the loop works",
+                "Install on Windows",
+                "Install on macOS/Linux",
+                "Use on Claude Code",
+                "Use on Codex",
+                "Model selection",
+                "Durable runs and resumption",
+                "Privacy and safety",
+                "Limitations",
+                "Development and tests",
+                "Credits and license",
+            ),
+        )
+        for fragment in (
+            "/ultra-loop",
+            "$ultra-loop",
+            "install.ps1",
+            "install.sh",
+            ".ultra-loop/runs/",
+            "Interrogator",
+            "Orchestrator",
+            "Critic",
+            "VERIFIED",
+            "BLOCKED",
+            "Privacy",
+            "Limitations",
+            "--dry-run",
+            "credentials",
+            "tokens",
+            "private keys",
+        ):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, readme)
+
+    def test_public_license_and_upstream_notice_preserve_required_attribution(self) -> None:
+        """A missing MIT term or upstream attribution creates a public-package legal defect."""
+        license_text = (ROOT / "LICENSE").read_text(encoding="utf-8")
+        self.assertTrue(license_text.startswith("MIT License"))
+        self.assertIn("Copyright (c) 2026 jperezduerto", license_text)
+        for clause in (
+            "Permission is hereby granted, free of charge",
+            "THE SOFTWARE IS PROVIDED \"AS IS\"",
+            "IN NO EVENT SHALL THE",
+            "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE",
+        ):
+            with self.subTest(clause=clause):
+                self.assertIn(clause, license_text)
+
+        notices = (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+        self.assertIn("duolahypercho/gauntlet-loop", notices)
+        self.assertIn("https://github.com/duolahypercho/gauntlet-loop", notices)
+        self.assertIn("Copyright (c) 2026 duolahypercho", notices)
+        self.assertIn("MIT License", notices)
+
+    def test_ci_checks_both_supported_platforms_and_native_installers(self) -> None:
+        """A one-platform workflow cannot catch a broken public installer or shell contract."""
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        for fragment in (
+            "windows-latest",
+            "ubuntu-latest",
+            "3.11",
+            "python -m unittest discover -s tests -v",
+            "python skills/ultra-loop/scripts/run_state.py --help",
+            "python skills/ultra-loop/scripts/model_policy.py --help",
+            "bash -n install.sh",
+            "install.sh --source-root",
+            "[scriptblock]::Create",
+            "tests.test_installers",
+        ):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, workflow)
+
     def test_skill_is_explicit_only(self) -> None:
         data = (SKILL / "agents" / "openai.yaml").read_text(encoding="utf-8")
         self.assertIn("allow_implicit_invocation: false", data)

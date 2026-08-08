@@ -1,0 +1,40 @@
+name: Ultra Loop CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python-version: ['3.11']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run full test suite
+        run: python -m unittest discover -s tests -v
+      - name: Check helper command interfaces
+        run: |
+          python skills/ultra-loop/scripts/run_state.py --help
+          python skills/ultra-loop/scripts/model_policy.py --help
+      - name: Parse PowerShell installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '[void][scriptblock]::Create((Get-Content -Raw ./install.ps1))'
+      - name: Execute PowerShell installer behavior tests
+        if: runner.os == 'Windows'
+        run: python -m unittest tests.test_installers -v
+      - name: Validate Bash installer and exercise dry run
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          bash -n install.sh
+          bash ./install.sh --source-root "$PWD" --claude-dir "$RUNNER_TEMP/claude" --codex-dir "$RUNNER_TEMP/codex" --dry-run
