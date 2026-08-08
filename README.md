@@ -71,7 +71,11 @@ Codex loads the skill from `$CODEX_HOME/skills/ultra-loop/` (or `~/.codex/skills
 
 ## Model selection
 
-Ultra Loop uses the host-visible model inventory as the authority. It selects only exposed exact identifiers, records requested and selected models, fallbacks, rationales, and uncertainty, and never claims that a hidden or rolling alias is a confirmed model. If an appropriate model or required agent capability is unavailable, the run must end `BLOCKED` with a setup diagnostic.
+Ultra Loop uses the host-visible model inventory as the authority. When exact inventory is visible, it selects only exact exposed identifiers. It records requested and selected models, fallbacks, rationales, and uncertainty, and never claims that a hidden identifier or rolling alias is a confirmed underlying model.
+
+When Claude's inventory is opaque, Ultra Loop may use the rolling `opus` alias for lead roles and the rolling `sonnet` alias for worker and critic roles. It records those aliases, their fallback rationale, and `uncertainty: true`; it does not infer a dated model behind either alias. When a known inventory has no available capable model, Ultra Loop uses the host default with `uncertainty: true`. For Codex, that same fallback also applies when inventory is absent: it omits an explicit model override and uses the Codex host default. `host-default` is not a model identifier and is never passed as an override.
+
+A truthful uncertain fallback is valid. A run is `BLOCKED` only when a required capability is genuinely insufficient—for example, the host cannot create an independent critic while retaining supervision—not merely because the precise model identity is unobservable.
 
 ## Durable runs and resumption
 

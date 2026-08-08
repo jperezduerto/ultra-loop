@@ -54,6 +54,26 @@ def _frontmatter(text: str) -> tuple[dict[str, str], str]:
     return fields, "\n".join(lines[closing + 1 :])
 
 
+def _workflow_test_steps(workflow: str) -> dict[str, str]:
+    """Return named step blocks scoped to the workflow's `test` job."""
+    job = re.search(
+        r"(?ms)^  test:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow
+    )
+    if not job:
+        raise AssertionError("workflow must define a test job")
+    lines = job.group("body").splitlines()
+    steps: dict[str, list[str]] = {}
+    current_name: str | None = None
+    for line in lines:
+        match = re.fullmatch(r"      - name: (.+)", line)
+        if match:
+            current_name = match.group(1)
+            steps[current_name] = [line]
+        elif current_name is not None:
+            steps[current_name].append(line)
+    return {name: "\n".join(block) for name, block in steps.items()}
+
+
 class SkillContractTests(unittest.TestCase):
     def test_public_package_documents_supported_hosts_and_safety_contracts(self) -> None:
         """Removing an advertised host, privacy guard, or terminal verdict misleads users."""
@@ -115,26 +135,76 @@ class SkillContractTests(unittest.TestCase):
         notices = (ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
         self.assertIn("duolahypercho/gauntlet-loop", notices)
         self.assertIn("https://github.com/duolahypercho/gauntlet-loop", notices)
-        self.assertIn("Copyright (c) 2026 duolahypercho", notices)
-        self.assertIn("MIT License", notices)
+        upstream_mit_notice = """MIT License
+
+Copyright (c) 2026 duolahypercho
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the \"Software\"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE."""
+        self.assertIn(upstream_mit_notice, notices)
+
+    def test_readme_distinguishes_truthful_model_fallbacks_from_capability_blocks(self) -> None:
+        """Opaque inventory must not turn a documented safe fallback into a false block."""
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        for statement in (
+            "exact exposed identifiers",
+            "rolling `opus` alias for lead roles",
+            "rolling `sonnet` alias for worker and critic roles",
+            "Codex host default",
+            "`host-default` is not a model identifier",
+            "`uncertainty: true`",
+            "A truthful uncertain fallback is valid",
+            "genuinely insufficient",
+            "known inventory has no available capable model",
+        ):
+            with self.subTest(statement=statement):
+                self.assertIn(statement, readme)
 
     def test_ci_checks_both_supported_platforms_and_native_installers(self) -> None:
         """A one-platform workflow cannot catch a broken public installer or shell contract."""
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        for fragment in (
-            "windows-latest",
-            "ubuntu-latest",
-            "3.11",
-            "python -m unittest discover -s tests -v",
-            "python skills/ultra-loop/scripts/run_state.py --help",
-            "python skills/ultra-loop/scripts/model_policy.py --help",
-            "bash -n install.sh",
-            "install.sh --source-root",
-            "[scriptblock]::Create",
-            "tests.test_installers",
-        ):
-            with self.subTest(fragment=fragment):
-                self.assertIn(fragment, workflow)
+        lines = workflow.splitlines()
+        for trigger in ("  push:", "  pull_request:", "  workflow_dispatch:"):
+            with self.subTest(trigger=trigger):
+                self.assertIn(trigger, lines)
+        self.assertIn("  test:", lines)
+        self.assertIn("        os: [windows-latest, ubuntu-latest]", lines)
+        self.assertIn("        python-version: ['3.11']", lines)
+
+        steps = _workflow_test_steps(workflow)
+        self.assertIn("python -m unittest discover -s tests -v", steps["Run full test suite"])
+        helpers = steps["Check helper command interfaces"]
+        self.assertIn("python skills/ultra-loop/scripts/run_state.py --help", helpers)
+        self.assertIn("python skills/ultra-loop/scripts/model_policy.py --help", helpers)
+
+        powershell_parse = steps["Parse PowerShell installer"]
+        self.assertIn("if: runner.os == 'Windows'", powershell_parse)
+        self.assertIn("shell: pwsh", powershell_parse)
+        self.assertIn("[scriptblock]::Create", powershell_parse)
+        windows_installer = steps["Execute PowerShell installer behavior tests"]
+        self.assertIn("if: runner.os == 'Windows'", windows_installer)
+        self.assertIn("python -m unittest tests.test_installers -v", windows_installer)
+
+        bash_installer = steps["Validate Bash installer and exercise dry run"]
+        self.assertIn("if: runner.os == 'Linux'", bash_installer)
+        self.assertIn("shell: bash", bash_installer)
+        self.assertIn("bash -n install.sh", bash_installer)
+        self.assertIn("bash ./install.sh --source-root", bash_installer)
 
     def test_skill_is_explicit_only(self) -> None:
         data = (SKILL / "agents" / "openai.yaml").read_text(encoding="utf-8")
