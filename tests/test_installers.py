@@ -365,8 +365,8 @@ exit $LASTEXITCODE
             self.assertEqual("old claude", claude_skill.read_text(encoding="utf-8"))
             self.assertEqual("old codex", codex_skill.read_text(encoding="utf-8"))
             self.assertEqual("old command", command.read_text(encoding="utf-8"))
-            self.assertFalse(list(root.rglob(".ultra-loop.stage.*")))
-            self.assertFalse(list(root.rglob(".ultra-loop.command.stage.*")))
+            self.assertFalse(list(root.rglob(".ultra-loop.stage-*")))
+            self.assertFalse(list(root.rglob(".ultra-loop.command.stage-*")))
 
     def test_powershell_rejects_incomplete_source(self) -> None:
         """A source missing the required skill files must not produce an installation."""
