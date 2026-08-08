@@ -24,11 +24,14 @@ function Resolve-FileSystemTargetPath {
         throw "A destination path must not be empty."
     }
     $location = Get-Location
-    $isAbsolute = [System.IO.Path]::IsPathFullyQualified($Path)
-    if (-not $isAbsolute -and $location.Provider.Name -ne "FileSystem") {
+    if ($Path -match '^[^:]+::') {
+        throw "Destination must use a FileSystem path: $Path"
+    }
+    $isRooted = [System.IO.Path]::IsPathRooted($Path)
+    if (-not $isRooted -and $location.Provider.Name -ne "FileSystem") {
         throw "Relative destination paths require a FileSystem current location: $Path"
     }
-    $candidate = if ($isAbsolute) { $Path } else { Join-Path $location.ProviderPath $Path }
+    $candidate = if ($isRooted) { $Path } else { Join-Path $location.ProviderPath $Path }
     $candidate = [System.IO.Path]::GetFullPath($candidate)
     $tail = [System.Collections.Generic.List[string]]::new()
     $probe = $candidate

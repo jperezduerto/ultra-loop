@@ -22,8 +22,8 @@ while (($#)); do
 done
 
 canonical_path() {
-  local value="$1" candidate base
-  local -a tail=()
+  local value="$1" candidate base part
+  local -a tail=() normalized=()
   [[ -n "$value" ]] || { printf '%s\n' "destination path must not be empty" >&2; exit 2; }
   case "$value" in
     /*) candidate="$value" ;;
@@ -38,8 +38,21 @@ canonical_path() {
     candidate="$(dirname -- "$candidate")"
   fi
   base="$(cd -P -- "$candidate" && pwd)"
-  for value in "${tail[@]}"; do
-    base="$base/$value"
+  for part in "${tail[@]}"; do
+    case "$part" in
+      ''|.) ;;
+      ..)
+        if ((${#normalized[@]})); then
+          unset "normalized[${#normalized[@]}-1]"
+        else
+          base="$(cd -P -- "$base/.." && pwd)"
+        fi
+        ;;
+      *) normalized+=("$part") ;;
+    esac
+  done
+  for part in "${normalized[@]}"; do
+    base="$base/$part"
   done
   printf '%s\n' "$base"
 }
