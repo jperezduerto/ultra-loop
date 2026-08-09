@@ -82,13 +82,39 @@ class RunStateTransitionTests(unittest.TestCase):
             transition_run(run, state, f"enter {state}")
         return run
 
-    def test_clarification_returns_to_interrogation(self) -> None:
+    def make_resolved_planning_clarification(self) -> Path:
         run = self.make_run()
-        for state in ("INTERROGATING", "SPECIFYING", "PLANNING", "CLARIFYING"):
+        for state in ("INTERROGATING", "SPECIFYING", "PLANNING"):
             transition_run(run, state, f"enter {state}")
-        result = transition_run(run, "INTERROGATING", "clarification requested")
-        self.assertEqual(result["state"], "INTERROGATING")
-        self.assertEqual(len(result["history"]), 5)
+        packet = run / "clarifications" / "q001.md"
+        write_clarification_packet(packet)
+        record_clarification(
+            run,
+            "clarifications/q001.md",
+            "PLANNING",
+            "interrogator-context-binding",
+            "Spawn a fresh interrogator with the bound planning packet.",
+        )
+        answer = run / "clarifications" / "q001-answer.md"
+        answer.write_text("# Clarification Answer\n\nUse schema v2.\n", encoding="utf-8")
+        answer_clarification(
+            run,
+            "clarifications/q001-answer.md",
+            "Task 7 simulated fixture",
+        )
+        return run
+
+    def test_direct_clarification_transition_is_rejected_without_mutation(self) -> None:
+        run = self.make_run()
+        for state in ("INTERROGATING", "SPECIFYING", "PLANNING"):
+            transition_run(run, state, f"enter {state}")
+        status_path = run / "status.json"
+        before = status_path.read_bytes()
+
+        with self.assertRaisesRegex(ValueError, "atomic clarification commands"):
+            transition_run(run, "CLARIFYING", "must use clarify")
+
+        self.assertEqual(status_path.read_bytes(), before)
 
     def test_invalid_transition_preserves_previous_status(self) -> None:
         run = self.make_run()
@@ -153,6 +179,7 @@ class RunStateTransitionTests(unittest.TestCase):
         self.assertEqual(
             status["pending_clarification"],
             {
+                "clarify_transition_index": None,
                 "clarification_id": "q001",
                 "fresh_context_recovery": "Spawn a fresh interrogator with the packet and requirements paths.",
                 "interrogator_context_id": "interrogator-context-001",
@@ -254,6 +281,88 @@ class RunStateTransitionTests(unittest.TestCase):
                 run,
                 "clarifications/q001-answer.md",
                 "Task 7 simulated fixture",
+            )
+
+        self.assertEqual(status_path.read_bytes(), before)
+
+    def test_legal_but_incoherent_resolved_origin_blocks_transition_without_mutation(self) -> None:
+        run = self.make_resolved_planning_clarification()
+        status_path = run / "status.json"
+        status = load_status(run)
+        status["clarification_history"][0]["origin_stage"] = "INTERROGATING"
+        status_path.write_text(json.dumps(status), encoding="utf-8")
+        before = status_path.read_bytes()
+
+        self.assertTrue(any("lifecycle" in error for error in validate_run(run)))
+        with self.assertRaisesRegex(ValueError, "clarification"):
+            transition_run(run, "SPECIFYING", "must fail closed")
+
+        self.assertEqual(status_path.read_bytes(), before)
+
+    def test_legal_but_incoherent_resolved_origin_blocks_record_without_mutation(self) -> None:
+        run = self.make_resolved_planning_clarification()
+        packet = run / "clarifications" / "q002.md"
+        write_clarification_packet(packet)
+        status_path = run / "status.json"
+        status = load_status(run)
+        status["clarification_history"][0]["origin_stage"] = "INTERROGATING"
+        status_path.write_text(json.dumps(status), encoding="utf-8")
+        before = status_path.read_bytes()
+
+        with self.assertRaisesRegex(ValueError, "clarification"):
+            record_clarification(
+                run,
+                "clarifications/q002.md",
+                "INTERROGATING",
+                "interrogator-context-next",
+                "Spawn a fresh interrogator with the next packet.",
+            )
+
+        self.assertEqual(status_path.read_bytes(), before)
+
+    def test_legal_but_incoherent_resolved_origin_blocks_answer_without_mutation(self) -> None:
+        run = self.make_resolved_planning_clarification()
+        packet = run / "clarifications" / "q002.md"
+        write_clarification_packet(packet)
+        record_clarification(
+            run,
+            "clarifications/q002.md",
+            "INTERROGATING",
+            "interrogator-context-next",
+            "Spawn a fresh interrogator with the next packet.",
+        )
+        answer = run / "clarifications" / "q002-answer.md"
+        answer.write_text("# Clarification Answer\n\nUse schema v3.\n", encoding="utf-8")
+        status_path = run / "status.json"
+        status = load_status(run)
+        status["clarification_history"][0]["origin_stage"] = "INTERROGATING"
+        status_path.write_text(json.dumps(status), encoding="utf-8")
+        before = status_path.read_bytes()
+
+        with self.assertRaisesRegex(ValueError, "clarification"):
+            answer_clarification(
+                run,
+                "clarifications/q002-answer.md",
+                "Task 7 simulated fixture",
+            )
+
+        self.assertEqual(status_path.read_bytes(), before)
+
+    def test_blank_packet_identity_is_rejected_before_atomic_write(self) -> None:
+        run = self.make_run()
+        transition_run(run, "INTERROGATING", "start requirements discovery")
+        packet = run / "clarifications" / "   .md"
+        write_clarification_packet(packet)
+        status_path = run / "status.json"
+        before = status_path.read_bytes()
+
+        with self.assertRaisesRegex(ValueError, "clarification id must be non-empty"):
+            record_clarification(
+                run,
+                "clarifications/   .md",
+                "INTERROGATING",
+                "interrogator-context-blank",
+                "Spawn a fresh interrogator with the blank-id packet.",
             )
 
         self.assertEqual(status_path.read_bytes(), before)
@@ -422,6 +531,52 @@ class RunStateValidationTests(unittest.TestCase):
                     validate_run(run),
                 )
                 with self.assertRaisesRegex(ValueError, "clarification history"):
+                    transition_run(run, "SPECIFYING", "must fail closed")
+                self.assertEqual(status_path.read_bytes(), before)
+
+    def test_resolved_clarification_binds_artifacts_timestamps_and_order_to_history(self) -> None:
+        corruptions = {
+            "planning-edge-artifact": lambda status: status["history"][3].update(
+                artifact="clarifications/wrong.md"
+            ),
+            "planning-edge-timestamp": lambda status: status["history"][3].update(
+                at="2026-01-01T00:00:00Z"
+            ),
+            "record-time-after-resolution": lambda status: status[
+                "clarification_history"
+            ][0].update(recorded_at="2099-01-01T00:00:00Z"),
+        }
+        for name, corrupt in corruptions.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                run = self.make_run(Path(tmp))
+                for state in ("INTERROGATING", "SPECIFYING", "PLANNING"):
+                    transition_run(run, state, f"enter {state}")
+                packet = run / "clarifications" / "q001.md"
+                write_clarification_packet(packet)
+                record_clarification(
+                    run,
+                    "clarifications/q001.md",
+                    "PLANNING",
+                    "interrogator-context-order",
+                    "Spawn a fresh interrogator with the planning packet.",
+                )
+                answer = run / "clarifications" / "q001-answer.md"
+                answer.write_text(
+                    "# Clarification Answer\n\nUse schema v2.\n", encoding="utf-8"
+                )
+                answer_clarification(
+                    run,
+                    "clarifications/q001-answer.md",
+                    "Task 7 simulated fixture",
+                )
+                status_path = run / "status.json"
+                status = load_status(run)
+                corrupt(status)
+                status_path.write_text(json.dumps(status), encoding="utf-8")
+                before = status_path.read_bytes()
+
+                self.assertTrue(any("clarification" in error for error in validate_run(run)))
+                with self.assertRaisesRegex(ValueError, "clarification"):
                     transition_run(run, "SPECIFYING", "must fail closed")
                 self.assertEqual(status_path.read_bytes(), before)
 

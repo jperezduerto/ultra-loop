@@ -59,6 +59,7 @@ Use these positive templates verbatim as the output shape. Add detail beneath fi
 {
   "pending_clarification": {
     "clarification_id": "q001",
+    "clarify_transition_index": "<zero-based history index for PLANNING, null for INTERROGATING>",
     "packet": "clarifications/q001.md",
     "packet_sha256": "<sha256>",
     "origin_stage": "INTERROGATING | PLANNING",
@@ -69,6 +70,7 @@ Use these positive templates verbatim as the output shape. Add detail beneath fi
   "clarification_history": [
     {
       "clarification_id": "q001",
+      "clarify_transition_index": "<zero-based history index for PLANNING, null for INTERROGATING>",
       "packet": "clarifications/q001.md",
       "packet_sha256": "<sha256>",
       "origin_stage": "PLANNING",
@@ -78,13 +80,14 @@ Use these positive templates verbatim as the output shape. Add detail beneath fi
       "answer_artifact": "clarifications/q001-answer.md",
       "answer_sha256": "<sha256>",
       "answer_provenance": "<source and whether simulated>",
+      "answer_transition_index": "<zero-based history index for PLANNING, null for INTERROGATING>",
       "resolved_at": "<UTC ISO-8601>"
     }
   ]
 }
 ```
 
-While unanswered, `pending_clarification` prevents forward lifecycle transitions. `answer-clarification` atomically appends the bound packet, answer, and provenance to `clarification_history`, clears `pending_clarification`, and returns a planning-origin question from `CLARIFYING` to `INTERROGATING`. An interrogation-origin question remains in `INTERROGATING` throughout.
+While unanswered, `pending_clarification` prevents forward lifecycle transitions. Planning-origin indices bind the record to the exact packet and answer transitions in `history`; their artifacts and timestamps must match and be consecutive. Interrogation-origin indices are `null` because that clarification never changes lifecycle state. Unbound, duplicated, reordered, or mismatched clarification edges are corrupt. `answer-clarification` atomically appends the bound packet, answer, and provenance to `clarification_history`, clears `pending_clarification`, and returns a planning-origin question from `CLARIFYING` to `INTERROGATING`. An interrogation-origin question remains in `INTERROGATING` throughout.
 
 ## Implementation Plan
 

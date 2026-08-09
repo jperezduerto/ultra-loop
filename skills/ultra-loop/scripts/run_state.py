@@ -27,6 +27,7 @@ CLARIFICATION_PACKET_FIELDS = (
     "Resolution and resulting requirements revision",
 )
 PENDING_CLARIFICATION_FIELDS = {
+    "clarify_transition_index",
     "clarification_id",
     "fresh_context_recovery",
     "interrogator_context_id",
@@ -39,6 +40,7 @@ RESOLVED_CLARIFICATION_FIELDS = PENDING_CLARIFICATION_FIELDS | {
     "answer_artifact",
     "answer_provenance",
     "answer_sha256",
+    "answer_transition_index",
     "resolved_at",
 }
 TRANSITIONS = {
@@ -124,6 +126,7 @@ def _clarification_record_errors(
     label: str,
     *,
     resolved: bool,
+    lifecycle_history: object,
     expected_state: object | None = None,
 ) -> list[str]:
     """Return every structural and artifact error for one clarification record."""
@@ -201,22 +204,166 @@ def _clarification_record_errors(
                 errors.append(
                     f"{label} clarification answer artifact digest does not match"
                 )
+
+    recorded_at = _parse_utc_iso8601(record.get("recorded_at"))
+    resolved_at = _parse_utc_iso8601(record.get("resolved_at")) if resolved else None
+    if recorded_at is not None and resolved_at is not None and recorded_at > resolved_at:
+        errors.append(f"{label} clarification timestamps are out of order")
+
+    clarify_index = record.get("clarify_transition_index")
+    answer_index = record.get("answer_transition_index") if resolved else None
+    if origin == "PLANNING":
+        errors.extend(
+            _clarification_transition_errors(
+                lifecycle_history,
+                clarify_index,
+                label,
+                edge="clarify",
+                source="PLANNING",
+                destination="CLARIFYING",
+                artifact=record.get("packet"),
+                timestamp=record.get("recorded_at"),
+            )
+        )
+        if resolved:
+            errors.extend(
+                _clarification_transition_errors(
+                    lifecycle_history,
+                    answer_index,
+                    label,
+                    edge="answer",
+                    source="CLARIFYING",
+                    destination="INTERROGATING",
+                    artifact=record.get("answer_artifact"),
+                    timestamp=record.get("resolved_at"),
+                )
+            )
+            if (
+                isinstance(clarify_index, int)
+                and not isinstance(clarify_index, bool)
+                and isinstance(answer_index, int)
+                and not isinstance(answer_index, bool)
+                and answer_index != clarify_index + 1
+            ):
+                errors.append(
+                    f"{label} clarification lifecycle transitions are out of order"
+                )
+    elif origin == "INTERROGATING":
+        if clarify_index is not None or (resolved and answer_index is not None):
+            errors.append(
+                f"{label} initial clarification must not bind lifecycle transitions"
+            )
     return errors
 
 
-def _clarification_history_errors(run_dir: Path, history: object) -> list[str]:
-    if not isinstance(history, list):
+def _clarification_transition_errors(
+    lifecycle_history: object,
+    index: object,
+    label: str,
+    *,
+    edge: str,
+    source: str,
+    destination: str,
+    artifact: object,
+    timestamp: object,
+) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(index, int) or isinstance(index, bool):
+        return [f"{label} has an invalid {edge} clarification lifecycle index"]
+    if not isinstance(lifecycle_history, list) or not 0 <= index < len(lifecycle_history):
+        return [f"{label} {edge} clarification lifecycle index is out of range"]
+    transition = lifecycle_history[index]
+    if not isinstance(transition, dict):
+        return [f"{label} {edge} clarification lifecycle entry is not an object"]
+    if transition.get("from") != source or transition.get("to") != destination:
+        errors.append(f"{label} {edge} clarification lifecycle edge does not match")
+    if transition.get("artifact") != artifact:
+        errors.append(f"{label} {edge} clarification lifecycle artifact does not match")
+    if transition.get("at") != timestamp:
+        errors.append(f"{label} {edge} clarification lifecycle timestamp does not match")
+    return errors
+
+
+def _clarification_state_errors(
+    run_dir: Path,
+    pending: object,
+    clarification_history: object,
+    lifecycle_history: object,
+    state: object,
+) -> list[str]:
+    if not isinstance(clarification_history, list):
         return ["clarification history is not an array"]
     errors: list[str] = []
-    for index, entry in enumerate(history):
+    bound_indices: list[int] = []
+    previous_resolution: datetime | None = None
+    for index, entry in enumerate(clarification_history):
         errors.extend(
             _clarification_record_errors(
                 run_dir,
                 entry,
                 f"clarification history entry {index}",
                 resolved=True,
+                lifecycle_history=lifecycle_history,
             )
         )
+        if isinstance(entry, dict):
+            for field in ("clarify_transition_index", "answer_transition_index"):
+                value = entry.get(field)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    bound_indices.append(value)
+            recorded_at = _parse_utc_iso8601(entry.get("recorded_at"))
+            resolved_at = _parse_utc_iso8601(entry.get("resolved_at"))
+            if (
+                previous_resolution is not None
+                and recorded_at is not None
+                and recorded_at < previous_resolution
+            ):
+                errors.append(
+                    f"clarification history entry {index} overlaps the prior resolution"
+                )
+            if resolved_at is not None:
+                previous_resolution = resolved_at
+
+    if pending is not None:
+        errors.extend(
+            _clarification_record_errors(
+                run_dir,
+                pending,
+                "pending clarification",
+                resolved=False,
+                lifecycle_history=lifecycle_history,
+                expected_state=state,
+            )
+        )
+        if isinstance(pending, dict):
+            value = pending.get("clarify_transition_index")
+            if isinstance(value, int) and not isinstance(value, bool):
+                bound_indices.append(value)
+            pending_at = _parse_utc_iso8601(pending.get("recorded_at"))
+            if (
+                previous_resolution is not None
+                and pending_at is not None
+                and pending_at < previous_resolution
+            ):
+                errors.append("pending clarification overlaps the prior resolution")
+
+    duplicates = {index for index in bound_indices if bound_indices.count(index) > 1}
+    for index in sorted(duplicates):
+        errors.append(f"clarification lifecycle index {index} is bound more than once")
+    if isinstance(lifecycle_history, list):
+        bound = set(bound_indices)
+        for index, transition in enumerate(lifecycle_history):
+            if not isinstance(transition, dict):
+                continue
+            source = transition.get("from")
+            destination = transition.get("to")
+            is_clarification_edge = (
+                source == "PLANNING" and destination == "CLARIFYING"
+            ) or (source == "CLARIFYING" and destination == "INTERROGATING")
+            if is_clarification_edge and index not in bound:
+                errors.append(
+                    f"history entry {index} has an unbound clarification lifecycle transition"
+                )
     return errors
 
 
@@ -281,35 +428,36 @@ def transition_run(
         raise ValueError("status has no valid current state")
     if current_state in TERMINAL_STATES:
         raise ValueError(f"terminal state {current_state} cannot transition")
+    history = status.get("history")
+    if not isinstance(history, list):
+        raise ValueError("status has no valid transition history")
     pending = status.get("pending_clarification")
+    clarification_errors = _clarification_state_errors(
+        run_dir,
+        pending,
+        status.get("clarification_history", []),
+        history,
+        current_state,
+    )
     if pending is not None:
-        pending_errors = _clarification_record_errors(
-            run_dir,
-            pending,
-            "pending clarification",
-            resolved=False,
-            expected_state=current_state,
-        )
-        if pending_errors:
+        if clarification_errors:
             raise ValueError(
-                "pending clarification is invalid: " + "; ".join(pending_errors)
+                "pending clarification is invalid: " + "; ".join(clarification_errors)
             )
         raise ValueError(
             f"pending clarification {pending['clarification_id']} must be answered before transition"
         )
-    clarification_errors = _clarification_history_errors(
-        run_dir, status.get("clarification_history", [])
-    )
     if clarification_errors:
         raise ValueError(
             "invalid clarification history: " + "; ".join(clarification_errors)
         )
+    if current_state == "CLARIFYING" or to_state == "CLARIFYING":
+        raise ValueError(
+            "CLARIFYING lifecycle edges require the atomic clarification commands"
+        )
     if to_state not in TRANSITIONS.get(current_state, set()):
         raise ValueError(f"{current_state} -> {to_state} is not an allowed transition")
 
-    history = status.get("history")
-    if not isinstance(history, list):
-        raise ValueError("status has no valid transition history")
     transition: dict[str, object] = {
         "at": _utc_now(),
         "from": current_state,
@@ -359,16 +507,25 @@ def record_clarification(
     if not isinstance(history, list):
         raise ValueError("status has no valid transition history")
     clarification_history = status.get("clarification_history", [])
-    history_errors = _clarification_history_errors(run_dir, clarification_history)
+    history_errors = _clarification_state_errors(
+        run_dir,
+        None,
+        clarification_history,
+        history,
+        status.get("state"),
+    )
     if history_errors:
         raise ValueError("invalid clarification history: " + "; ".join(history_errors))
     next_history = list(history)
     next_state = origin_stage
+    recorded_at = _utc_now()
+    clarify_transition_index: int | None = None
     if origin_stage == "PLANNING":
+        clarify_transition_index = len(next_history)
         next_history.append(
             {
                 "artifact": relative_packet,
-                "at": _utc_now(),
+                "at": recorded_at,
                 "from": "PLANNING",
                 "reason": "Planning returned a persisted clarification packet.",
                 "to": "CLARIFYING",
@@ -377,6 +534,7 @@ def record_clarification(
         next_state = "CLARIFYING"
 
     pending = {
+        "clarify_transition_index": clarify_transition_index,
         "clarification_id": packet_path.stem,
         "fresh_context_recovery": fresh_context_recovery.strip(),
         "interrogator_context_id": (
@@ -385,7 +543,7 @@ def record_clarification(
         "origin_stage": origin_stage,
         "packet": relative_packet,
         "packet_sha256": _sha256(packet_path),
-        "recorded_at": _utc_now(),
+        "recorded_at": recorded_at,
     }
     next_status = {
         **status,
@@ -394,6 +552,15 @@ def record_clarification(
         "pending_clarification": pending,
         "state": next_state,
     }
+    pending_errors = _clarification_state_errors(
+        run_dir,
+        pending,
+        clarification_history,
+        next_history,
+        next_state,
+    )
+    if pending_errors:
+        raise ValueError("invalid constructed clarification: " + "; ".join(pending_errors))
     _write_json_atomic(run_dir / "status.json", next_status)
     return next_status
 
@@ -411,19 +578,19 @@ def answer_clarification(
     if not isinstance(answer_provenance, str) or not answer_provenance.strip():
         raise ValueError("answer provenance must be non-empty")
 
-    pending_errors = _clarification_record_errors(
+    history = status.get("history")
+    if not isinstance(history, list):
+        raise ValueError("status has invalid transition history")
+    clarification_history = status.get("clarification_history", [])
+    pending_errors = _clarification_state_errors(
         run_dir,
         pending,
-        "pending clarification",
-        resolved=False,
-        expected_state=status.get("state"),
+        clarification_history,
+        history,
+        status.get("state"),
     )
     if pending_errors:
         raise ValueError("invalid pending clarification: " + "; ".join(pending_errors))
-    clarification_history = status.get("clarification_history", [])
-    history_errors = _clarification_history_errors(run_dir, clarification_history)
-    if history_errors:
-        raise ValueError("invalid clarification history: " + "; ".join(history_errors))
 
     packet_relative = pending.get("packet")
     packet_digest = pending.get("packet_sha256")
@@ -437,16 +604,15 @@ def answer_clarification(
     )
 
     origin_stage = pending["origin_stage"]
-    history = status.get("history")
-    if not isinstance(history, list):
-        raise ValueError("status has invalid transition history")
-
     next_history = list(history)
+    resolved_at = _utc_now()
+    answer_transition_index: int | None = None
     if origin_stage == "PLANNING":
+        answer_transition_index = len(next_history)
         next_history.append(
             {
                 "artifact": relative_answer,
-                "at": _utc_now(),
+                "at": resolved_at,
                 "from": "CLARIFYING",
                 "reason": "Clarification answer and provenance were persisted.",
                 "to": "INTERROGATING",
@@ -457,8 +623,9 @@ def answer_clarification(
         "answer_artifact": relative_answer,
         "answer_provenance": answer_provenance.strip(),
         "answer_sha256": _sha256(answer_path),
+        "answer_transition_index": answer_transition_index,
         "packet": relative_packet,
-        "resolved_at": _utc_now(),
+        "resolved_at": resolved_at,
     }
     next_status = {
         **status,
@@ -467,6 +634,18 @@ def answer_clarification(
         "pending_clarification": None,
         "state": "INTERROGATING",
     }
+    resolution_errors = _clarification_state_errors(
+        run_dir,
+        None,
+        next_status["clarification_history"],
+        next_history,
+        "INTERROGATING",
+    )
+    if resolution_errors:
+        raise ValueError(
+            "invalid constructed clarification resolution: "
+            + "; ".join(resolution_errors)
+        )
     _write_json_atomic(run_dir / "status.json", next_status)
     return next_status
 
@@ -557,30 +736,31 @@ def validate_run(run_dir: Path) -> list[str]:
 def _validate_clarification_state(
     run_dir: Path, status: dict[str, object], errors: list[str]
 ) -> None:
-    pending = status.get("pending_clarification")
-    if pending is not None:
-        errors.extend(
-            _clarification_record_errors(
-                run_dir,
-                pending,
-                "pending clarification",
-                resolved=False,
-                expected_state=status.get("state"),
-            )
-        )
     errors.extend(
-        _clarification_history_errors(run_dir, status.get("clarification_history", []))
+        _clarification_state_errors(
+            run_dir,
+            status.get("pending_clarification"),
+            status.get("clarification_history", []),
+            status.get("history"),
+            status.get("state"),
+        )
     )
 
 
-def _is_utc_iso8601(value: object) -> bool:
+def _parse_utc_iso8601(value: object) -> datetime | None:
     if not isinstance(value, str) or not value.endswith("Z"):
-        return False
+        return None
     try:
         parsed = datetime.fromisoformat(f"{value[:-1]}+00:00")
     except ValueError:
-        return False
-    return parsed.utcoffset() == timezone.utc.utcoffset(parsed)
+        return None
+    if parsed.utcoffset() != timezone.utc.utcoffset(parsed):
+        return None
+    return parsed
+
+
+def _is_utc_iso8601(value: object) -> bool:
+    return _parse_utc_iso8601(value) is not None
 
 
 def _load_json_for_validation(
