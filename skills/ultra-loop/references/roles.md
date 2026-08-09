@@ -15,7 +15,7 @@ Supervisor dispatches include:
 - Required output schema and evidence
 - Safety, authorization, permission, and concurrency limits
 
-Spawned agents do not ask the user directly. When an interrogator returns a question packet, the supervisor persists the packet, records `CLARIFYING`, surfaces the question to the user, waits for the answer, records answer provenance, sends the answer to the interrogator, and reactivates the orchestrator only after the interrogator versions the requirements. Repeat this relay for every unresolved planning dependency.
+Spawned agents do not ask the user directly. For an interrogator-stage question, the supervisor persists and surfaces the packet while the run remains `INTERROGATING`, waits for the answer, records provenance, and continues the interrogator. For an orchestrator-stage question, it persists the packet, records `PLANNING -> CLARIFYING`, surfaces and waits, then records the answer and `CLARIFYING -> INTERROGATING` before continuing the interrogator. Reactivate the orchestrator only after requirements are versioned. A relayable unanswered question is an in-progress clarification, not terminal `BLOCKED`.
 
 ## Lead Interrogator
 

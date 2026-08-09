@@ -17,6 +17,6 @@ Use the Agent/Task capabilities and concurrency controls exposed by the current 
 
 ## Clarification relay
 
-The Claude supervisor persists the interrogator's question packet and `CLARIFYING` transition, surfaces the question in the user-facing session, waits for the user's answer, records answer provenance, sends the recorded answer to the interrogator through the host's Agent/Task continuation capability, and reactivates the orchestrator only after receiving the new requirements version. Spawned Claude agents never attempt to ask the user directly. Repeat the relay for later planning gaps.
+For an interrogator-stage question, the Claude supervisor persists and surfaces the packet while the run remains `INTERROGATING`, waits for the user's answer, records answer provenance, and continues that interrogator through the host's Agent/Task continuation capability. For a planning-stage question, it records `PLANNING -> CLARIFYING`, surfaces and waits, then records the answer and `CLARIFYING -> INTERROGATING` before continuing the interrogator. The supervisor reactivates the orchestrator only after receiving the new requirements version. Spawned Claude agents never attempt to ask the user directly, and the supervisor does not terminally block a run merely because a surfaced answer is pending.
 
 Respect Claude's permission mode, tool allowlists, sandbox, repository instructions, and authorization boundaries. Ask for required permission or expanded authority through the host workflow; never bypass it in a subagent.

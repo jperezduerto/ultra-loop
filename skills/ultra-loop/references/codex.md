@@ -19,6 +19,6 @@ Build model candidates only from model identifiers explicitly listed by the curr
 
 ## Clarification relay
 
-The Codex supervisor persists the interrogator's question packet and `CLARIFYING` transition, surfaces the question in the user-facing thread, waits for the user's answer, records answer provenance, sends the recorded answer to the interrogator through an exposed messaging operation, and reactivates the orchestrator only after receiving the new requirements version. Spawned Codex agents never attempt to ask the user directly. Repeat the relay for later planning gaps.
+For an interrogator-stage question, the Codex supervisor persists and surfaces the packet while the run remains `INTERROGATING`, waits for the user's answer, records answer provenance, and continues that interrogator through an exposed messaging operation. For a planning-stage question, it records `PLANNING -> CLARIFYING`, surfaces and waits, then records the answer and `CLARIFYING -> INTERROGATING` before continuing the interrogator. The supervisor reactivates the orchestrator only after receiving the new requirements version. Spawned Codex agents never attempt to ask the user directly, and the supervisor does not terminally block a run merely because a surfaced answer is pending.
 
 Respect Codex filesystem scope, sandbox, permission and approval policy, authorization boundary, and any repository instructions. Surface a required approval or authority expansion to the user; never route around it through another agent.
