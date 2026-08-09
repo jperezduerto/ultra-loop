@@ -23,10 +23,17 @@ function Initialize-Python {
         if ($command) {
             $script:PythonExecutable = $command.Source
             $script:PythonPrefix = if ($candidate -eq "py") { @("-3") } else { @() }
+            $versionArguments = @($script:PythonPrefix) + @(
+                "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"
+            )
+            & $script:PythonExecutable @versionArguments | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "Python 3.11 or newer is required to validate the Ultra Loop package safely."
+            }
             return
         }
     }
-    throw "Python 3 is required to validate the Ultra Loop package safely."
+    throw "Python 3.11 or newer is required to validate the Ultra Loop package safely."
 }
 
 function Invoke-PackageValidator {
@@ -90,6 +97,34 @@ function Get-PathIdentity {
     param([Parameter(Mandatory = $true)][string]$Path)
     $output = Invoke-PackageValidator -Arguments @("identity", $Path)
     return @($output)[-1]
+}
+
+function Get-PackageDigest {
+    param(
+        [Parameter(Mandatory = $true)][string]$SkillPath,
+        [Parameter(Mandatory = $true)][string]$CommandPath
+    )
+    $output = Invoke-PackageValidator -Arguments @(
+        "validate", "--skill-root", $SkillPath, "--command-shim", $CommandPath
+    )
+    $lastLine = @($output)[-1]
+    if ($lastLine -notmatch '^Package is valid: (sha256:[0-9a-f]{64})$') {
+        throw "Package validator did not return a canonical digest."
+    }
+    return $Matches[1]
+}
+
+function Assert-PackageDigest {
+    param(
+        [Parameter(Mandatory = $true)][string]$SkillPath,
+        [Parameter(Mandatory = $true)][string]$CommandPath,
+        [Parameter(Mandatory = $true)][string]$Expected,
+        [Parameter(Mandatory = $true)][string]$Purpose
+    )
+    $actual = Get-PackageDigest -SkillPath $SkillPath -CommandPath $CommandPath
+    if ($actual -ne $Expected) {
+        throw "Package digest changed for $Purpose`: expected $Expected, found $actual"
+    }
 }
 
 function Assert-PathIdentity {
@@ -181,14 +216,14 @@ function New-StagedDirectory {
     param([Parameter(Mandatory = $true)][string]$DestinationParent)
     $path = Join-Path $DestinationParent (".ultra-loop.stage-" + [guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $path | Out-Null
-    return [pscustomobject]@{ Path = $path; Identity = Get-PathIdentity -Path $path }
+    return [pscustomobject]@{ Path = $path; Identity = Get-PathIdentity -Path $path; Digest = $null }
 }
 
 function New-StagedFile {
     param([Parameter(Mandatory = $true)][string]$DestinationParent)
     $path = Join-Path $DestinationParent (".ultra-loop.command.stage-" + [guid]::NewGuid().ToString("N"))
     New-Item -ItemType File -Path $path | Out-Null
-    return [pscustomobject]@{ Path = $path; Identity = Get-PathIdentity -Path $path }
+    return [pscustomobject]@{ Path = $path; Identity = Get-PathIdentity -Path $path; Digest = $null }
 }
 
 function Copy-SkillToStage {
@@ -251,10 +286,10 @@ function Promote-StagedItem {
         throw "Destination appeared concurrently before promotion: $Destination"
     }
     Move-Item -LiteralPath $Stage.Path -Destination $Destination
-    Assert-PathIdentity -Path $Destination -Expected $Stage.Identity -Purpose "promoted item"
     $record.Promoted = $true
-    $record.PromotedIdentity = $Stage.Identity
+    $record.PromotedIdentity = Get-PathIdentity -Path $Destination
     [void]$Stages.Remove($Stage)
+    Assert-PathIdentity -Path $Destination -Expected $Stage.Identity -Purpose "promoted item"
 }
 
 function Restore-Promotions {
@@ -292,10 +327,7 @@ $sourceRootPath = Resolve-ExistingFileSystemDirectory -Path $SourceRoot -Recursi
 $sourceIdentity = Get-PathIdentity -Path $sourceRootPath
 $skillSource = Join-Path (Join-Path $sourceRootPath "skills") "ultra-loop"
 $commandSource = Join-Path (Join-Path $sourceRootPath "commands") "ultra-loop.md"
-$validated = Invoke-PackageValidator -Arguments @(
-    "validate", "--skill-root", $skillSource, "--command-shim", $commandSource
-)
-$null = $validated
+$sourceDigest = Get-PackageDigest -SkillPath $skillSource -CommandPath $commandSource
 
 $claudeRoot = Resolve-FileSystemTargetPath -Path $ClaudeConfigDir
 $codexRoot = Resolve-FileSystemTargetPath -Path $CodexHome
@@ -352,16 +384,25 @@ try {
     Copy-Item -LiteralPath $commandSource -Destination $commandStage.Path -Force
     $commandStage.Identity = Get-PathIdentity -Path $commandStage.Path
 
-    foreach ($stage in @($claudeStage, $codexStage)) {
-        $validated = Invoke-PackageValidator -Arguments @(
-            "validate", "--skill-root", $stage.Path, "--command-shim", $commandStage.Path
-        )
-        $null = $validated
+    $claudeStage.Digest = Get-PackageDigest -SkillPath $claudeStage.Path -CommandPath $commandStage.Path
+    $codexStage.Digest = Get-PackageDigest -SkillPath $codexStage.Path -CommandPath $commandStage.Path
+    if ($claudeStage.Digest -ne $sourceDigest -or $codexStage.Digest -ne $sourceDigest) {
+        throw "A staged package digest does not match the validated source package."
     }
 
+    Assert-PackageDigest -SkillPath $claudeStage.Path -CommandPath $commandStage.Path -Expected $claudeStage.Digest -Purpose "Claude staged package before promotion"
     Promote-StagedItem -Stage $claudeStage -Destination $claudeSkillDestination -ParentRecord $parentRecords[$claudeSkillParent] -SourcePath $sourceRootPath -SourceIdentity $sourceIdentity -Promotions $promotions -Stages $stages
+    Assert-PackageDigest -SkillPath $claudeSkillDestination -CommandPath $commandStage.Path -Expected $claudeStage.Digest -Purpose "installed Claude skill after promotion"
+
+    Assert-PackageDigest -SkillPath $codexStage.Path -CommandPath $commandStage.Path -Expected $codexStage.Digest -Purpose "Codex staged package before promotion"
     Promote-StagedItem -Stage $codexStage -Destination $codexSkillDestination -ParentRecord $parentRecords[$codexSkillParent] -SourcePath $sourceRootPath -SourceIdentity $sourceIdentity -Promotions $promotions -Stages $stages
+    Assert-PackageDigest -SkillPath $codexSkillDestination -CommandPath $commandStage.Path -Expected $codexStage.Digest -Purpose "installed Codex skill after promotion"
+
+    Assert-PackageDigest -SkillPath $claudeSkillDestination -CommandPath $commandStage.Path -Expected $claudeStage.Digest -Purpose "Claude package before command promotion"
+    Assert-PackageDigest -SkillPath $codexSkillDestination -CommandPath $commandStage.Path -Expected $codexStage.Digest -Purpose "Codex package before command promotion"
     Promote-StagedItem -Stage $commandStage -Destination $commandDestination -ParentRecord $parentRecords[$claudeCommandParent] -SourcePath $sourceRootPath -SourceIdentity $sourceIdentity -Promotions $promotions -Stages $stages
+    Assert-PackageDigest -SkillPath $claudeSkillDestination -CommandPath $commandDestination -Expected $claudeStage.Digest -Purpose "final installed Claude package"
+    Assert-PackageDigest -SkillPath $codexSkillDestination -CommandPath $commandDestination -Expected $codexStage.Digest -Purpose "final installed Codex package"
     $succeeded = $true
 }
 catch {

@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import stat
-import subprocess
 import sys
 from urllib.parse import unquote
 
@@ -165,7 +166,7 @@ def parse_frontmatter(skill_md: Path) -> dict[str, object]:
         result[key] = _scalar(raw_value, f"frontmatter {key}")
         index += 1
 
-    if set(result) < {"name", "description"}:
+    if not {"name", "description"} <= set(result):
         missing = sorted({"name", "description"} - set(result))
         raise ValidationError(f"Invalid frontmatter missing: {', '.join(missing)}")
     name = result["name"]
@@ -283,38 +284,133 @@ def validate_command_shim(path: Path) -> None:
         raise ValidationError("Claude command shim must forward $ARGUMENTS exactly once")
 
 
+def _has_main_guard(tree: ast.AST) -> bool:
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare):
+            continue
+        comparison = node.test
+        if (
+            isinstance(comparison.left, ast.Name)
+            and comparison.left.id == "__name__"
+            and len(comparison.ops) == 1
+            and isinstance(comparison.ops[0], ast.Eq)
+            and len(comparison.comparators) == 1
+            and isinstance(comparison.comparators[0], ast.Constant)
+            and comparison.comparators[0].value == "__main__"
+        ):
+            return True
+    return False
+
+
+def _static_cli_commands(tree: ast.AST) -> set[str]:
+    commands: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr != "add_parser" or not node.args:
+            continue
+        first = node.args[0]
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            commands.add(first.value)
+    return commands
+
+
 def validate_python(skill_root: Path) -> None:
     scripts = sorted((skill_root / "scripts").rglob("*.py"))
     if not scripts:
         raise ValidationError("Python helper scripts are missing")
+    trees: dict[str, ast.AST] = {}
     for script in scripts:
         source = script.read_text(encoding="utf-8")
         try:
-            compile(source, str(script), "exec")
+            trees[script.relative_to(skill_root).as_posix()] = compile(
+                source, str(script), "exec", ast.PyCF_ONLY_AST
+            )
         except (SyntaxError, ValueError) as error:
             raise ValidationError(f"Python helper does not compile: {script}: {error}") from error
-    environment = os.environ.copy()
-    environment.update({"PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"})
-    for relative in ("scripts/model_policy.py", "scripts/run_state.py"):
-        helper = skill_root / relative
-        try:
-            completed = subprocess.run(
-                [sys.executable, "-B", str(helper), "--help"],
-                cwd=skill_root,
-                env=environment,
-                text=True,
-                capture_output=True,
-                timeout=15,
-                check=False,
+
+    required_commands = {
+        "scripts/model_policy.py": {"select"},
+        "scripts/run_state.py": {
+            "init",
+            "transition",
+            "clarify",
+            "answer-clarification",
+            "task-create",
+            "task-result",
+            "critic-verdict",
+            "task-integrate",
+            "validate",
+            "repair",
+        },
+    }
+    for relative, expected_commands in required_commands.items():
+        tree = trees[relative]
+        functions = {
+            node.name for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        has_argument_parser = any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "ArgumentParser"
+            for node in ast.walk(tree)
+        )
+        commands = _static_cli_commands(tree)
+        missing_commands = sorted(expected_commands - commands)
+        if (
+            "_build_parser" not in functions
+            or "main" not in functions
+            or not has_argument_parser
+            or not _has_main_guard(tree)
+            or missing_commands
+        ):
+            detail = f"; missing commands: {', '.join(missing_commands)}" if missing_commands else ""
+            raise ValidationError(f"Python helper CLI shape is invalid: {relative}{detail}")
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def package_digest(skill_root: Path, command_shim: Path) -> str:
+    """Hash a canonical manifest of every package path, type, size, and file byte digest."""
+    records: list[dict[str, object]] = []
+    for path in sorted(skill_root.rglob("*"), key=lambda item: item.relative_to(skill_root).as_posix()):
+        relative = path.relative_to(skill_root).as_posix()
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            records.append({"path": relative, "type": "directory"})
+        elif stat.S_ISREG(info.st_mode):
+            records.append(
+                {
+                    "path": relative,
+                    "type": "file",
+                    "size": info.st_size,
+                    "sha256": _file_sha256(path),
+                }
             )
-        except (OSError, subprocess.TimeoutExpired) as error:
-            raise ValidationError(f"Python helper --help failed: {relative}: {error}") from error
-        if completed.returncode != 0 or "usage:" not in completed.stdout.casefold():
-            detail = (completed.stderr or completed.stdout).strip()
-            raise ValidationError(f"Python helper --help failed: {relative}: {detail}")
+        else:
+            raise ValidationError(f"Package contains an unsupported object type: {path}")
+    command_info = command_shim.lstat()
+    if not stat.S_ISREG(command_info.st_mode):
+        raise ValidationError(f"Command shim is not a regular file: {command_shim}")
+    records.append(
+        {
+            "path": "@command-shim/ultra-loop.md",
+            "type": "file",
+            "size": command_info.st_size,
+            "sha256": _file_sha256(command_shim),
+        }
+    )
+    manifest = json.dumps(records, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+    return "sha256:" + hashlib.sha256(manifest.encode("utf-8")).hexdigest()
 
 
-def validate_package(skill_root_raw: str, command_shim_raw: str) -> None:
+def validate_package(skill_root_raw: str, command_shim_raw: str) -> str:
     lexical_skill_root = Path(os.path.abspath(os.path.normpath(skill_root_raw)))
     if not lexical_skill_root.is_dir():
         raise ValidationError(
@@ -337,6 +433,7 @@ def validate_package(skill_root_raw: str, command_shim_raw: str) -> None:
     validate_openai_yaml(skill_root / "agents/openai.yaml")
     validate_command_shim(command_shim)
     validate_python(skill_root)
+    return package_digest(skill_root, command_shim)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -359,8 +456,8 @@ def main(argv: list[str] | None = None) -> int:
     arguments = build_parser().parse_args(argv)
     try:
         if arguments.command == "validate":
-            validate_package(arguments.skill_root, arguments.command_shim)
-            print("Package is valid")
+            digest = validate_package(arguments.skill_root, arguments.command_shim)
+            print(f"Package is valid: {digest}")
         elif arguments.command == "identity":
             print(path_identity(arguments.path))
         else:

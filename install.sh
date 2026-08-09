@@ -32,7 +32,11 @@ if command -v python3 >/dev/null 2>&1; then
 elif command -v python >/dev/null 2>&1; then
   python_cmd="$(command -v python)"
 else
-  printf '%s\n' 'Python 3 is required to validate the Ultra Loop package safely.' >&2
+  printf '%s\n' 'Python 3.11 or newer is required to validate the Ultra Loop package safely.' >&2
+  exit 1
+fi
+if ! "$python_cmd" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
+  printf '%s\n' 'Python 3.11 or newer is required to validate the Ultra Loop package safely.' >&2
   exit 1
 fi
 
@@ -59,6 +63,26 @@ safe_target_path() {
 
 identity() {
   run_validator identity "$1"
+}
+
+package_digest() {
+  local skill_path="$1" command_path="$2" output digest
+  output="$(run_validator validate --skill-root "$skill_path" --command-shim "$command_path")" || return 1
+  digest="${output##*Package is valid: }"
+  [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+    printf '%s\n' 'Package validator did not return a canonical digest.' >&2
+    return 1
+  }
+  printf '%s\n' "$digest"
+}
+
+assert_package_digest() {
+  local skill_path="$1" command_path="$2" expected="$3" purpose="$4" actual
+  actual="$(package_digest "$skill_path" "$command_path")" || return 1
+  [[ "$actual" == "$expected" ]] || {
+    printf 'Package digest changed for %s: expected %s, found %s\n' "$purpose" "$expected" "$actual" >&2
+    return 1
+  }
 }
 
 assert_identity() {
@@ -103,7 +127,7 @@ source_root="$(safe_source_path "$source_root")"
 source_identity="$(identity "$source_root")"
 skill_source="$source_root/skills/ultra-loop"
 command_source="$source_root/commands/ultra-loop.md"
-run_validator validate --skill-root "$skill_source" --command-shim "$command_source" >/dev/null
+source_digest="$(package_digest "$skill_source" "$command_source")"
 
 claude_dir="$(safe_target_path "$claude_dir")"
 codex_dir="$(safe_target_path "$codex_dir")"
@@ -256,9 +280,9 @@ promote_stage() {
     return 1
   fi
   mv -- "$stage" "$destination"
-  assert_identity "$destination" "$stage_id" 'promoted item'
   promotion_promoted[index]=true
-  promotion_promoted_ids[index]="$stage_id"
+  promotion_promoted_ids[index]="$(identity "$destination")"
+  assert_identity "$destination" "$stage_id" 'promoted item'
 }
 
 ensure_directory "$claude_skill_parent"
@@ -278,14 +302,28 @@ command_stage="$(mktemp "$claude_command_parent/.ultra-loop.command.stage.XXXXXX
 command_stage_id="$(identity "$command_stage")"
 cp -- "$command_source" "$command_stage"
 
-run_validator validate --skill-root "$claude_stage" --command-shim "$command_stage" >/dev/null
-run_validator validate --skill-root "$codex_stage" --command-shim "$command_stage" >/dev/null
+claude_stage_digest="$(package_digest "$claude_stage" "$command_stage")"
+codex_stage_digest="$(package_digest "$codex_stage" "$command_stage")"
+if [[ "$claude_stage_digest" != "$source_digest" || "$codex_stage_digest" != "$source_digest" ]]; then
+  printf '%s\n' 'A staged package digest does not match the validated source package.' >&2
+  exit 1
+fi
 
+assert_package_digest "$claude_stage" "$command_stage" "$claude_stage_digest" 'Claude staged package before promotion'
 promote_stage "$claude_stage" "$claude_stage_id" "$claude_destination" "$claude_skill_parent" "$claude_parent_id"
+assert_package_digest "$claude_destination" "$command_stage" "$claude_stage_digest" 'installed Claude skill after promotion'
 claude_stage=""
+
+assert_package_digest "$codex_stage" "$command_stage" "$codex_stage_digest" 'Codex staged package before promotion'
 promote_stage "$codex_stage" "$codex_stage_id" "$codex_destination" "$codex_skill_parent" "$codex_parent_id"
+assert_package_digest "$codex_destination" "$command_stage" "$codex_stage_digest" 'installed Codex skill after promotion'
 codex_stage=""
+
+assert_package_digest "$claude_destination" "$command_stage" "$claude_stage_digest" 'Claude package before command promotion'
+assert_package_digest "$codex_destination" "$command_stage" "$codex_stage_digest" 'Codex package before command promotion'
 promote_stage "$command_stage" "$command_stage_id" "$command_destination" "$claude_command_parent" "$command_parent_id"
+assert_package_digest "$claude_destination" "$command_destination" "$claude_stage_digest" 'final installed Claude package'
+assert_package_digest "$codex_destination" "$command_destination" "$codex_stage_digest" 'final installed Codex package'
 command_stage=""
 
 printf 'Installed Claude skill: %s\n' "$claude_destination"

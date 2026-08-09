@@ -19,7 +19,7 @@ The terminal verdict is exactly `VERIFIED` when every required gate has direct e
 
 ## Install on Windows
 
-Clone this repository, then use PowerShell from its root. The dry run semantically validates the source package and prints the destinations without copying anything:
+The installer requires Python 3.11 or newer available as `python`, `python3`, or the Windows `py -3` launcher. Clone this repository, then use PowerShell from its root. The dry run semantically validates the source package and prints the destinations without copying anything:
 
 ```powershell
 .\install.ps1 -SourceRoot $PWD -DryRun
@@ -35,7 +35,7 @@ The installer validates strict skill metadata, direct package references, host m
 
 ## Install on macOS/Linux
 
-From the repository root, first preview the destinations:
+The installer requires Python 3.11 or newer available as `python3` or `python`. From the repository root, first preview the destinations:
 
 ```bash
 ./install.sh --source-root "$PWD" --dry-run

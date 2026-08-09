@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -51,6 +52,7 @@ class PackageValidatorTests(unittest.TestCase):
             completed = self.validate(source)
             self.assertEqual(0, completed.returncode, completed.stderr)
             self.assertIn("Package is valid", completed.stdout)
+            self.assertRegex(completed.stdout, r"sha256:[0-9a-f]{64}")
             self.assertFalse(list(source.rglob("__pycache__")))
             self.assertFalse(list(source.rglob("*.pyc")))
 
@@ -66,6 +68,9 @@ class PackageValidatorTests(unittest.TestCase):
                 "---\nname: ultra-loop\ndescription: broken\ncommands: arbitrary\n---\n"
             ),
             "blank description": "---\nname: ultra-loop\ndescription: \n---\n",
+            "missing description with allowed extra": (
+                "---\nname: ultra-loop\nlicense: MIT\n---\n"
+            ),
         }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -78,6 +83,8 @@ class PackageValidatorTests(unittest.TestCase):
                     completed = self.validate(source)
                     self.assertNotEqual(0, completed.returncode)
                     self.assertIn("frontmatter", completed.stderr.casefold())
+                    self.assertNotIn("traceback", completed.stderr.casefold())
+                    self.assertNotIn("keyerror", completed.stderr.casefold())
 
     def test_rejects_missing_or_escaping_direct_markdown_reference(self) -> None:
         """A broken or package-escaping Markdown link would produce an incomplete install."""
@@ -101,11 +108,11 @@ class PackageValidatorTests(unittest.TestCase):
                     self.assertNotEqual(0, completed.returncode)
                     self.assertIn("reference", completed.stderr.casefold())
 
-    def test_rejects_invalid_python_and_failing_helper_help(self) -> None:
-        """Existence-only checks miss syntax errors and import-time helper failures."""
+    def test_rejects_invalid_python_and_missing_static_cli_shape(self) -> None:
+        """Static validation must catch syntax and required CLI interface loss."""
         fixtures = {
             "syntax": "def broken(:\n",
-            "help": "raise RuntimeError('unsafe helper')\n",
+            "interface": "def main():\n    return 0\n",
         }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -118,6 +125,55 @@ class PackageValidatorTests(unittest.TestCase):
                     completed = self.validate(source)
                     self.assertNotEqual(0, completed.returncode)
                     self.assertIn("python", completed.stderr.casefold())
+
+    def test_validation_never_executes_candidate_python(self) -> None:
+        """A marker-writing top-level statement must remain inert during validation."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = self.make_source(root)
+            marker = root / "validator-executed.txt"
+            helper = source / "skills/ultra-loop/scripts/model_policy.py"
+            original = helper.read_text(encoding="utf-8")
+            helper.write_text(
+                original.replace(
+                    'if __name__ == "__main__":',
+                    f"__import__('pathlib').Path({str(marker)!r}).write_text('executed')\n\n"
+                    'if __name__ == "__main__":',
+                ),
+                encoding="utf-8",
+            )
+            completed = self.validate(source)
+            self.assertEqual(0, completed.returncode, completed.stderr)
+            self.assertFalse(marker.exists())
+
+    def test_manifest_changes_with_file_content_and_path(self) -> None:
+        """A content/path manifest that ignores either change cannot bind a staged tree."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = self.make_source(root)
+            first = self.validate(source)
+            self.assertEqual(0, first.returncode, first.stderr)
+            first_digest = re.search(r"sha256:[0-9a-f]{64}", first.stdout).group(0)
+            reference = source / "skills/ultra-loop/references/roles.md"
+            reference.write_text(reference.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+            second = self.validate(source)
+            self.assertEqual(0, second.returncode, second.stderr)
+            second_digest = re.search(r"sha256:[0-9a-f]{64}", second.stdout).group(0)
+            self.assertNotEqual(first_digest, second_digest)
+
+            extra = source / "skills/ultra-loop/references/extra.md"
+            extra.write_text("extra\n", encoding="utf-8")
+            third = self.validate(source)
+            self.assertEqual(0, third.returncode, third.stderr)
+            third_digest = re.search(r"sha256:[0-9a-f]{64}", third.stdout).group(0)
+            self.assertNotEqual(second_digest, third_digest)
+
+            command = source / "commands/ultra-loop.md"
+            command.write_text(command.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+            fourth = self.validate(source)
+            self.assertEqual(0, fourth.returncode, fourth.stderr)
+            fourth_digest = re.search(r"sha256:[0-9a-f]{64}", fourth.stdout).group(0)
+            self.assertNotEqual(third_digest, fourth_digest)
 
     def test_rejects_invalid_openai_metadata_and_command_shim(self) -> None:
         """Host discovery and explicit argument forwarding require semantic metadata."""

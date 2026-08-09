@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -555,6 +556,140 @@ exit $LASTEXITCODE
             self.assertEqual("old", (old / "sentinel.txt").read_text(encoding="utf-8"))
             self.assertFalse(list(old.parent.glob("ultra-loop.backup-*")))
 
+    def test_powershell_validation_never_executes_source_or_staged_helpers(self) -> None:
+        """Source and stage validation must treat candidate Python strictly as data."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = self.copy_source(root)
+            source_marker = root / "source-executed.txt"
+            helper = source / "skills/ultra-loop/scripts/model_policy.py"
+            original = helper.read_text(encoding="utf-8")
+            helper.write_text(
+                original.replace(
+                    'if __name__ == "__main__":',
+                    f"__import__('pathlib').Path({str(source_marker)!r}).write_text('executed')\n\n"
+                    'if __name__ == "__main__":',
+                ),
+                encoding="utf-8",
+            )
+            completed = self.run_powershell_source(source, root / "source-host")
+            self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
+            self.assertFalse(source_marker.exists())
+
+            stage_marker = root / "stage-executed.txt"
+            payload = (
+                "__import__('pathlib').Path("
+                + json.dumps(str(stage_marker))
+                + ").write_text('executed')"
+            )
+            runner = root / "inject-stage-helper.ps1"
+            runner.write_text(
+                """function Copy-Item {{
+    param([string]$LiteralPath, [string]$Destination, [switch]$Recurse, [switch]$Force)
+    Microsoft.PowerShell.Management\\Copy-Item @PSBoundParameters
+    if ($Destination -like '*.ultra-loop.stage-*' -and $LiteralPath -like '*scripts') {{
+        $helper = Join-Path (Join-Path $Destination 'scripts') 'model_policy.py'
+        $content = [System.IO.File]::ReadAllText($helper)
+        $replacement = @'
+{payload}
+
+if __name__ == "__main__":
+'@
+        [System.IO.File]::WriteAllText($helper, $content.Replace('if __name__ == "__main__":', $replacement))
+    }}
+}}
+& '{installer}' -SourceRoot '{source}' -ClaudeConfigDir '{claude}' -CodexHome '{codex}'
+exit $LASTEXITCODE
+""".format(
+                    payload=payload, installer=str(REPO / "install.ps1"), source=str(REPO),
+                    claude=str(root / "stage-host/claude"), codex=str(root / "stage-host/codex"),
+                ),
+                encoding="utf-8",
+            )
+            completed = subprocess.run(
+                [self.active_powershell, "-NoProfile", "-File", str(runner)],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(0, completed.returncode)
+            self.assertFalse(stage_marker.exists())
+            self.assertFalse((root / "stage-host/claude").exists())
+            self.assertFalse((root / "stage-host/codex").exists())
+
+    def test_powershell_rolls_back_post_validation_stage_mutation(self) -> None:
+        """Changing staged bytes after validation must not install unvalidated content."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.run_powershell(root)
+            old = root / "claude/skills/ultra-loop/sentinel.txt"
+            old.write_text("old claude", encoding="utf-8")
+            runner = root / "mutate-before-move.ps1"
+            runner.write_text(
+                """$global:ultraLoopMoveCount = 0
+function Move-Item {{
+    param([string]$LiteralPath, [string]$Destination)
+    $global:ultraLoopMoveCount++
+    if ($global:ultraLoopMoveCount -eq 2) {{
+        Add-Content -LiteralPath (Join-Path (Join-Path $LiteralPath 'references') 'roles.md') -Value 'mutated after validation'
+    }}
+    Microsoft.PowerShell.Management\\Move-Item -LiteralPath $LiteralPath -Destination $Destination
+}}
+& '{installer}' -SourceRoot '{source}' -ClaudeConfigDir '{claude}' -CodexHome '{codex}'
+exit $LASTEXITCODE
+""".format(
+                    installer=str(REPO / "install.ps1"), source=str(REPO),
+                    claude=str(root / "claude"), codex=str(root / "codex"),
+                ),
+                encoding="utf-8",
+            )
+            completed = subprocess.run(
+                [self.active_powershell, "-NoProfile", "-File", str(runner)],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(0, completed.returncode)
+            self.assertNotIn("Installed Claude skill:", completed.stdout)
+            self.assertIn("digest changed", (completed.stdout + completed.stderr).casefold())
+            self.assertEqual("old claude", old.read_text(encoding="utf-8"))
+            self.assertNotIn("mutated after validation", (old.parent / "references/roles.md").read_text(encoding="utf-8"))
+
+    def test_powershell_rolls_back_post_validation_stage_swap(self) -> None:
+        """Replacing the validated stage object must restore the prior destination."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.run_powershell(root)
+            old = root / "claude/skills/ultra-loop/sentinel.txt"
+            old.write_text("old claude", encoding="utf-8")
+            swap = root / "swap-stage"
+            shutil.copytree(REPO / "skills/ultra-loop", swap)
+            (swap / "SKILL.md").write_text("swapped stage\n", encoding="utf-8")
+            runner = root / "swap-before-move.ps1"
+            runner.write_text(
+                """$global:ultraLoopMoveCount = 0
+function Move-Item {{
+    param([string]$LiteralPath, [string]$Destination)
+    $global:ultraLoopMoveCount++
+    if ($global:ultraLoopMoveCount -eq 2) {{
+        Microsoft.PowerShell.Management\\Move-Item -LiteralPath $LiteralPath -Destination '{displaced}'
+        Microsoft.PowerShell.Management\\Move-Item -LiteralPath '{swap}' -Destination $LiteralPath
+    }}
+    Microsoft.PowerShell.Management\\Move-Item -LiteralPath $LiteralPath -Destination $Destination
+}}
+& '{installer}' -SourceRoot '{source}' -ClaudeConfigDir '{claude}' -CodexHome '{codex}'
+exit $LASTEXITCODE
+""".format(
+                    displaced=str(root / "displaced-stage"), swap=str(swap),
+                    installer=str(REPO / "install.ps1"), source=str(REPO),
+                    claude=str(root / "claude"), codex=str(root / "codex"),
+                ),
+                encoding="utf-8",
+            )
+            completed = subprocess.run(
+                [self.active_powershell, "-NoProfile", "-File", str(runner)],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(0, completed.returncode)
+            self.assertNotIn("Installed Claude skill:", completed.stdout)
+            self.assertEqual("old claude", old.read_text(encoding="utf-8"))
+
     def test_powershell_rejects_reparse_source_and_destination_parent(self) -> None:
         """A junction alias must not bypass source or destination identity checks."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -828,6 +963,131 @@ exit $LASTEXITCODE
             self.assertNotEqual(0, completed.returncode)
             self.assertEqual("old", (old / "sentinel.txt").read_text(encoding="utf-8"))
             self.assertFalse(list(old.parent.glob("ultra-loop.backup-*")))
+
+    def test_bash_validation_never_executes_source_or_staged_helpers(self) -> None:
+        """Native validation must never launch Python from source or staged packages."""
+        if BASH is None:
+            self.skipTest("Bash is unavailable")
+        real_cp = shutil.which("cp")
+        self.assertIsNotNone(real_cp)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = self.copy_source(root)
+            source_marker = root / "source-executed.txt"
+            helper = source / "skills/ultra-loop/scripts/model_policy.py"
+            original = helper.read_text(encoding="utf-8")
+            helper.write_text(
+                original.replace(
+                    'if __name__ == "__main__":',
+                    f"__import__('pathlib').Path({str(source_marker)!r}).write_text('executed')\n\n"
+                    'if __name__ == "__main__":',
+                ),
+                encoding="utf-8",
+            )
+            completed = self.run_bash_source(source, root / "source-host")
+            self.assertEqual(0, completed.returncode, completed.stderr)
+            self.assertFalse(source_marker.exists())
+
+            stage_marker = root / "stage-executed.txt"
+            payload = (
+                "__import__(\"pathlib\").Path("
+                + json.dumps(str(stage_marker))
+                + ").write_text(\"executed\")"
+            )
+            tools = root / "tools"
+            tools.mkdir()
+            copy = tools / "cp"
+            copy.write_text(
+                "#!/usr/bin/env bash\n"
+                f"'{real_cp}' \"$@\"\n"
+                "destination=${@: -1}\n"
+                "if [[ $destination == *.ultra-loop.stage.* || $destination == *.ultra-loop.stage.*/ ]]; then\n"
+                f"  sed -i '/^if __name__ ==/i\\{payload}' \"${{destination%/}}/scripts/model_policy.py\"\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            copy.chmod(0o755)
+            environment = os.environ | {"PATH": str(tools) + os.pathsep + os.environ["PATH"]}
+            completed = self.run_bash_source(REPO, root / "stage-host", env=environment)
+            self.assertNotEqual(0, completed.returncode)
+            self.assertFalse(stage_marker.exists())
+            self.assertFalse((root / "stage-host/claude").exists())
+            self.assertFalse((root / "stage-host/codex").exists())
+
+    def test_bash_rolls_back_post_validation_stage_mutation(self) -> None:
+        """Native promotion must reject content changed after semantic validation."""
+        if BASH is None:
+            self.skipTest("Bash is unavailable")
+        real_mv = shutil.which("mv")
+        self.assertIsNotNone(real_mv)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.run_bash(root)
+            old = root / "claude/skills/ultra-loop/sentinel.txt"
+            old.write_text("old claude", encoding="utf-8")
+            tools = root / "tools"
+            tools.mkdir()
+            counter = root / "mv-count"
+            mover = tools / "mv"
+            mover.write_text(
+                "#!/usr/bin/env bash\n"
+                "count=0; [[ -f $ULTRA_LOOP_MV_COUNT ]] && count=$(cat $ULTRA_LOOP_MV_COUNT)\n"
+                "count=$((count + 1)); printf '%s' $count > $ULTRA_LOOP_MV_COUNT\n"
+                "if [[ $count -eq 2 ]]; then printf '%s\\n' 'mutated after validation' >> \"$2/references/roles.md\"; fi\n"
+                f"exec '{real_mv}' \"$@\"\n",
+                encoding="utf-8",
+            )
+            mover.chmod(0o755)
+            environment = os.environ | {
+                "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+                "ULTRA_LOOP_MV_COUNT": str(counter),
+            }
+            completed = self.run_bash_source(REPO, root, env=environment)
+            self.assertNotEqual(0, completed.returncode)
+            self.assertNotIn("Installed Claude skill:", completed.stdout)
+            self.assertIn("digest changed", completed.stderr.casefold())
+            self.assertEqual("old claude", old.read_text(encoding="utf-8"))
+
+    def test_bash_rolls_back_post_validation_stage_swap(self) -> None:
+        """Native promotion must reject replacement of the validated stage inode."""
+        if BASH is None:
+            self.skipTest("Bash is unavailable")
+        real_mv = shutil.which("mv")
+        self.assertIsNotNone(real_mv)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.run_bash(root)
+            old = root / "claude/skills/ultra-loop/sentinel.txt"
+            old.write_text("old claude", encoding="utf-8")
+            swap = root / "swap-stage"
+            shutil.copytree(REPO / "skills/ultra-loop", swap)
+            (swap / "SKILL.md").write_text("swapped stage\n", encoding="utf-8")
+            tools = root / "tools"
+            tools.mkdir()
+            counter = root / "mv-count"
+            mover = tools / "mv"
+            mover.write_text(
+                "#!/usr/bin/env bash\n"
+                "count=0; [[ -f $ULTRA_LOOP_MV_COUNT ]] && count=$(cat $ULTRA_LOOP_MV_COUNT)\n"
+                "count=$((count + 1)); printf '%s' $count > $ULTRA_LOOP_MV_COUNT\n"
+                "if [[ $count -eq 2 ]]; then\n"
+                f"  '{real_mv}' \"$2\" \"$ULTRA_LOOP_DISPLACED\"\n"
+                f"  '{real_mv}' \"$ULTRA_LOOP_SWAP\" \"$2\"\n"
+                "fi\n"
+                f"exec '{real_mv}' \"$@\"\n",
+                encoding="utf-8",
+            )
+            mover.chmod(0o755)
+            environment = os.environ | {
+                "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+                "ULTRA_LOOP_MV_COUNT": str(counter),
+                "ULTRA_LOOP_SWAP": str(swap),
+                "ULTRA_LOOP_DISPLACED": str(root / "displaced-stage"),
+            }
+            completed = self.run_bash_source(REPO, root, env=environment)
+            self.assertNotEqual(0, completed.returncode)
+            self.assertNotIn("Installed Claude skill:", completed.stdout)
+            self.assertEqual("old claude", old.read_text(encoding="utf-8"))
 
     @unittest.skipIf(os.name == "nt", "Linux discovery regression")
     def test_bash_linux_discovery_ignores_fake_pwsh(self) -> None:
