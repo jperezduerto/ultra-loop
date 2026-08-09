@@ -15,6 +15,21 @@ It adds verified completion, interrogation, planning clarification, durable stat
 3. Workers execute disjoint assignments. A fresh, independent **Critic** reviews each artifact and its evidence. Workers cannot approve their own work.
 4. The supervisor integrates only currently approved artifact/evidence versions, then performs final verification.
 
+```mermaid
+flowchart TB
+    U[User task] --> I[Lead Interrogator]
+    I --> R[Clear requirements]
+    R --> O[Lead Orchestrator]
+    O --> W[Worker executes a bounded task]
+    W --> C[Fresh independent Critic]
+    C -->|APPROVE| G[Orchestrator integrates approved work]
+    C -->|REVISE| W
+    O -->|Missing information| I
+    G --> F{Final verification}
+    F -->|Every gate passes| V[VERIFIED]
+    F -->|A required gate cannot complete| B[BLOCKED]
+```
+
 The terminal verdict is exactly `VERIFIED` when every required gate has direct evidence, or `BLOCKED` when a required gate cannot be completed. Neither a partial test run nor an unavailable check is an approval.
 
 ## Install on Windows
