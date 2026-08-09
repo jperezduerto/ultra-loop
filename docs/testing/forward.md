@@ -118,3 +118,18 @@ Final command results after all implementation and evidence files were complete:
 - `python <skill-creator>/scripts/quick_validate.py <worktree>/skills/ultra-loop`: `Skill is valid!`; exit 0.
 - JSON parse check for all three committed evidence indices: passed.
 - Transient-path/secret-pattern scan and `git diff --check`: passed.
+
+## Global installation verification
+
+The reviewed package was installed globally for both supported hosts on Windows and checked against the source package on 2026-08-09.
+
+| Host | Host version | Installed path | Discovery result |
+|---|---|---|---|
+| Claude Code | `2.1.220` | `%USERPROFILE%\.claude\skills\ultra-loop` plus `%USERPROFILE%\.claude\commands\ultra-loop.md` | `/ultra-loop` resolved the installed skill, confirmed explicit-only activation, and selected the Claude overlay. No run state, agent, or project file was created. |
+| Codex CLI | `0.147.0` | `%USERPROFILE%\.codex\skills\ultra-loop` | `$ultra-loop` resolved the installed skill, confirmed explicit-only activation, and selected the Codex overlay. No run state, agent, or project file was created. Reading the overlay through the Windows Codex sandbox was blocked by `CreateProcessAsUserW` error 1312; the probe reported that limitation rather than claiming the read succeeded. |
+
+Codex also reported `multi_agent` as stable and enabled. The source, Claude installation, and Codex installation each passed the static package validator with the same canonical digest:
+
+`sha256:c5aeddc46d35e2ea81e9e232bce7f2170768deba489d818afb91e2b868a4aeea`
+
+The installation probes were deliberately discovery-only. They used an isolated temporary directory per host, disabled write-capable and agent tools where the host allowed it, and verified that no `.ultra-loop` state directory was created.
