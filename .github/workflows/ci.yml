@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
 
 jobs:
-  test:
-    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+  core-tests:
+    name: Core contracts / ${{ matrix.os }} / Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -19,22 +19,37 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Run full test suite
-        run: python -m unittest discover -s tests -v
+      - name: Run platform-independent contracts
+        run: python -m unittest tests.test_model_policy tests.test_run_state tests.test_skill_contract tests.test_package_validator -v
       - name: Check helper command interfaces
         run: |
           python skills/ultra-loop/scripts/run_state.py --help
           python skills/ultra-loop/scripts/model_policy.py --help
-      - name: Parse PowerShell installer
-        if: runner.os == 'Windows'
+
+  windows-installer:
+    name: Native PowerShell installers / Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Parse Windows PowerShell installer
         shell: pwsh
         run: '[void][scriptblock]::Create((Get-Content -Raw ./install.ps1))'
-      - name: Execute PowerShell installer behavior tests
-        if: runner.os == 'Windows'
+      - name: Execute Windows-only installer contracts
         run: python -m unittest tests.test_installers -v
-      - name: Validate Bash installer and exercise dry run
-        if: runner.os == 'Linux'
+
+  bash-installer:
+    name: Native Bash installer / Ubuntu
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Parse Bash installer
         shell: bash
-        run: |
-          bash -n install.sh
-          bash ./install.sh --source-root "$PWD" --claude-dir "$RUNNER_TEMP/claude" --codex-dir "$RUNNER_TEMP/codex" --dry-run
+        run: bash -n install.sh
+      - name: Execute Bash-only installer contracts
+        run: python -m unittest tests.test_installers -v

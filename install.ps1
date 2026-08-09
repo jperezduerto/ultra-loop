@@ -9,13 +9,55 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-function Resolve-ExistingFileSystemDirectory {
-    param([Parameter(Mandatory = $true)][string]$Path)
-    $resolved = Resolve-Path -LiteralPath $Path -ErrorAction Stop
-    if ($resolved.Provider.Name -ne "FileSystem" -or -not (Test-Path -LiteralPath $resolved.ProviderPath -PathType Container)) {
-        throw "Path must resolve to a FileSystem directory: $Path"
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+    throw "install.ps1 is supported only on Windows; use install.sh on macOS/Linux."
+}
+
+$script:ValidatorPath = Join-Path (Join-Path $PSScriptRoot "tools") "validate_package.py"
+$script:PythonExecutable = $null
+$script:PythonPrefix = @()
+
+function Initialize-Python {
+    foreach ($candidate in @("python", "python3", "py")) {
+        $command = Get-Command $candidate -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($command) {
+            $script:PythonExecutable = $command.Source
+            $script:PythonPrefix = if ($candidate -eq "py") { @("-3") } else { @() }
+            return
+        }
     }
-    return $resolved.ProviderPath
+    throw "Python 3 is required to validate the Ultra Loop package safely."
+}
+
+function Invoke-PackageValidator {
+    param([Parameter(Mandatory = $true)][string[]]$Arguments)
+    $invokeArguments = @($script:PythonPrefix) + @("-B", $script:ValidatorPath) + $Arguments
+    $output = & $script:PythonExecutable @invokeArguments 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw (($output | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine)
+    }
+    return @($output | ForEach-Object { $_.ToString() })
+}
+
+function Resolve-ExistingFileSystemDirectory {
+    param([Parameter(Mandatory = $true)][string]$Path, [switch]$Recursive)
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw "Path must not be empty."
+    }
+    $location = Get-Location
+    $candidate = if ([System.IO.Path]::IsPathRooted($Path)) {
+        $Path
+    } else {
+        if ($location.Provider.Name -ne "FileSystem") {
+            throw "Relative paths require a FileSystem current location: $Path"
+        }
+        Join-Path $location.ProviderPath $Path
+    }
+    $candidate = [System.IO.Path]::GetFullPath($candidate)
+    $arguments = @("safe-path", $candidate, "--directory")
+    if ($Recursive) { $arguments += "--recursive" }
+    $output = Invoke-PackageValidator -Arguments $arguments
+    return @($output)[-1]
 }
 
 function Resolve-FileSystemTargetPath {
@@ -40,53 +82,121 @@ function Resolve-FileSystemTargetPath {
     }
     $candidate = if ($isRooted) { $Path } else { Join-Path $location.ProviderPath $Path }
     $candidate = [System.IO.Path]::GetFullPath($candidate)
-    $tail = [System.Collections.Generic.List[string]]::new()
-    $probe = $candidate
-    while (-not (Test-Path -LiteralPath $probe)) {
-        $leaf = Split-Path -Path $probe -Leaf
-        $parent = Split-Path -Path $probe -Parent
-        if ([string]::IsNullOrEmpty($leaf) -or $parent -eq $probe) {
-            throw "Destination cannot be resolved as a FileSystem path: $Path"
-        }
-        $tail.Insert(0, $leaf)
-        $probe = $parent
-    }
-    if (-not (Test-Path -LiteralPath $probe -PathType Container)) {
-        $tail.Insert(0, (Split-Path -Path $probe -Leaf))
-        $probe = Split-Path -Path $probe -Parent
-    }
-    $resolved = Resolve-Path -LiteralPath $probe -ErrorAction Stop
-    if ($resolved.Provider.Name -ne "FileSystem") {
-        throw "Destination must resolve through the FileSystem provider: $Path"
-    }
-    $result = $resolved.ProviderPath
-    foreach ($part in $tail) {
-        $result = Join-Path $result $part
-    }
-    return [System.IO.Path]::GetFullPath($result)
+    $output = Invoke-PackageValidator -Arguments @("safe-path", $candidate, "--allow-missing")
+    return @($output)[-1]
 }
 
-function Assert-SkillLayout {
-    param([Parameter(Mandatory = $true)][string]$SkillPath)
-    foreach ($relativePath in @("SKILL.md", "agents/openai.yaml", "scripts/model_policy.py", "scripts/run_state.py")) {
-        $candidate = Join-Path $SkillPath $relativePath
-        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
-            throw "Required skill file is missing: $candidate"
+function Get-PathIdentity {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $output = Invoke-PackageValidator -Arguments @("identity", $Path)
+    return @($output)[-1]
+}
+
+function Assert-PathIdentity {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Expected,
+        [Parameter(Mandatory = $true)][string]$Purpose
+    )
+    $actual = Get-PathIdentity -Path $Path
+    if ($actual -ne $Expected) {
+        throw "Filesystem identity changed for $Purpose`: $Path"
+    }
+}
+
+function Test-PathOverlap {
+    param([Parameter(Mandatory = $true)][string]$First, [Parameter(Mandatory = $true)][string]$Second)
+    $firstPath = [System.IO.Path]::GetFullPath($First).TrimEnd('\', '/')
+    $secondPath = [System.IO.Path]::GetFullPath($Second).TrimEnd('\', '/')
+    if ([string]::Equals($firstPath, $secondPath, [StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    $firstPrefix = $firstPath + [System.IO.Path]::DirectorySeparatorChar
+    $secondPrefix = $secondPath + [System.IO.Path]::DirectorySeparatorChar
+    return $firstPath.StartsWith($secondPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+        $secondPath.StartsWith($firstPrefix, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Assert-DisjointPaths {
+    param([Parameter(Mandatory = $true)][string]$Source, [Parameter(Mandatory = $true)][string[]]$Destinations)
+    foreach ($destination in $Destinations) {
+        if (Test-PathOverlap -First $Source -Second $destination) {
+            throw "Source and destination paths overlap: $Source ; $destination"
+        }
+    }
+    for ($left = 0; $left -lt $Destinations.Count; $left++) {
+        for ($right = $left + 1; $right -lt $Destinations.Count; $right++) {
+            if (Test-PathOverlap -First $Destinations[$left] -Second $Destinations[$right]) {
+                throw "Promotion targets overlap: $($Destinations[$left]) ; $($Destinations[$right])"
+            }
+        }
+    }
+}
+
+function New-TrackedDirectory {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[object]]$CreatedParents
+    )
+    $missing = [System.Collections.Generic.List[string]]::new()
+    $probe = $Path
+    while (-not (Test-Path -LiteralPath $probe)) {
+        $missing.Insert(0, $probe)
+        $parent = Split-Path -Path $probe -Parent
+        if ([string]::IsNullOrEmpty($parent) -or $parent -eq $probe) {
+            throw "Destination parent cannot be resolved: $Path"
+        }
+        $probe = $parent
+    }
+    $safe = Invoke-PackageValidator -Arguments @("safe-path", $probe, "--directory")
+    $null = $safe
+    foreach ($directory in $missing) {
+        New-Item -ItemType Directory -Path $directory | Out-Null
+        $CreatedParents.Add([pscustomobject]@{
+            Path = $directory
+            Identity = Get-PathIdentity -Path $directory
+        })
+    }
+}
+
+function Remove-CreatedParents {
+    param([Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[object]]$CreatedParents)
+    for ($index = $CreatedParents.Count - 1; $index -ge 0; $index--) {
+        $record = $CreatedParents[$index]
+        if (-not (Test-Path -LiteralPath $record.Path -PathType Container)) { continue }
+        try {
+            Assert-PathIdentity -Path $record.Path -Expected $record.Identity -Purpose "installer-created parent"
+            [System.IO.Directory]::Delete($record.Path, $false)
+        }
+        catch [System.IO.IOException] {
+            # Preserve non-empty parents and concurrently populated directories.
+        }
+        catch {
+            Write-Warning "Preserving installer parent whose identity changed: $($record.Path)"
         }
     }
 }
 
 function New-StagedDirectory {
     param([Parameter(Mandatory = $true)][string]$DestinationParent)
-    $stage = Join-Path $DestinationParent (".ultra-loop.stage-" + [guid]::NewGuid().ToString("N"))
-    New-Item -ItemType Directory -Path $stage | Out-Null
-    return $stage
+    $path = Join-Path $DestinationParent (".ultra-loop.stage-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $path | Out-Null
+    return [pscustomobject]@{ Path = $path; Identity = Get-PathIdentity -Path $path }
+}
+
+function New-StagedFile {
+    param([Parameter(Mandatory = $true)][string]$DestinationParent)
+    $path = Join-Path $DestinationParent (".ultra-loop.command.stage-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType File -Path $path | Out-Null
+    return [pscustomobject]@{ Path = $path; Identity = Get-PathIdentity -Path $path }
 }
 
 function Copy-SkillToStage {
-    param([Parameter(Mandatory = $true)][string]$SkillSource, [Parameter(Mandatory = $true)][string]$Stage)
-    Get-ChildItem -LiteralPath $SkillSource -Force | Copy-Item -Destination $Stage -Recurse -Force
-    Assert-SkillLayout -SkillPath $Stage
+    param([Parameter(Mandatory = $true)][string]$SkillSource, [Parameter(Mandatory = $true)][object]$Stage)
+    foreach ($item in Get-ChildItem -LiteralPath $SkillSource -Force) {
+        Copy-Item -LiteralPath $item.FullName -Destination $Stage.Path -Recurse -Force
+    }
+    $Stage.Identity = Get-PathIdentity -Path $Stage.Path
 }
 
 function Get-BackupPath {
@@ -103,21 +213,47 @@ function Get-BackupPath {
 
 function Promote-StagedItem {
     param(
-        [Parameter(Mandatory = $true)][string]$Stage,
+        [Parameter(Mandatory = $true)][object]$Stage,
         [Parameter(Mandatory = $true)][string]$Destination,
+        [Parameter(Mandatory = $true)][object]$ParentRecord,
+        [Parameter(Mandatory = $true)][string]$SourcePath,
+        [Parameter(Mandatory = $true)][string]$SourceIdentity,
         [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[object]]$Promotions,
-        [Parameter(Mandatory = $true)][System.Collections.Generic.List[string]]$Stages
+        [Parameter(Mandatory = $true)][System.Collections.Generic.List[object]]$Stages
     )
-    $record = [pscustomobject]@{ Destination = $Destination; Backup = $null; BackupCreated = $false; Promoted = $false }
+    Assert-PathIdentity -Path $SourcePath -Expected $SourceIdentity -Purpose "source root"
+    Assert-PathIdentity -Path $ParentRecord.Path -Expected $ParentRecord.Identity -Purpose "destination parent"
+    Assert-PathIdentity -Path $Stage.Path -Expected $Stage.Identity -Purpose "staged item"
+    $record = [pscustomobject]@{
+        Destination = $Destination
+        Backup = $null
+        BackupCreated = $false
+        BackupIdentity = $null
+        Promoted = $false
+        PromotedIdentity = $null
+    }
     $Promotions.Add($record)
     if (Test-Path -LiteralPath $Destination) {
+        $safe = Invoke-PackageValidator -Arguments @("safe-path", $Destination)
+        $null = $safe
+        $destinationIdentity = Get-PathIdentity -Path $Destination
         $record.Backup = Get-BackupPath -Destination $Destination
+        Assert-PathIdentity -Path $Destination -Expected $destinationIdentity -Purpose "existing destination"
         Move-Item -LiteralPath $Destination -Destination $record.Backup
         $record.BackupCreated = $true
+        $record.BackupIdentity = $destinationIdentity
         Write-Host "Backed up existing item to: $($record.Backup)"
     }
-    Move-Item -LiteralPath $Stage -Destination $Destination
+    Assert-PathIdentity -Path $SourcePath -Expected $SourceIdentity -Purpose "source root"
+    Assert-PathIdentity -Path $ParentRecord.Path -Expected $ParentRecord.Identity -Purpose "destination parent"
+    Assert-PathIdentity -Path $Stage.Path -Expected $Stage.Identity -Purpose "staged item"
+    if (Test-Path -LiteralPath $Destination) {
+        throw "Destination appeared concurrently before promotion: $Destination"
+    }
+    Move-Item -LiteralPath $Stage.Path -Destination $Destination
+    Assert-PathIdentity -Path $Destination -Expected $Stage.Identity -Purpose "promoted item"
     $record.Promoted = $true
+    $record.PromotedIdentity = $Stage.Identity
     [void]$Stages.Remove($Stage)
 }
 
@@ -126,24 +262,40 @@ function Restore-Promotions {
     for ($index = $Promotions.Count - 1; $index -ge 0; $index--) {
         $record = $Promotions[$index]
         if ($record.Promoted -and (Test-Path -LiteralPath $record.Destination)) {
-            Remove-Item -LiteralPath $record.Destination -Recurse -Force
+            $currentIdentity = $null
+            try { $currentIdentity = Get-PathIdentity -Path $record.Destination } catch { }
+            if ($currentIdentity -eq $record.PromotedIdentity) {
+                Remove-Item -LiteralPath $record.Destination -Recurse -Force
+            } else {
+                Write-Warning "Preserving concurrently replaced destination: $($record.Destination)"
+            }
         }
         if ($record.BackupCreated -and -not (Test-Path -LiteralPath $record.Destination) -and (Test-Path -LiteralPath $record.Backup)) {
-            Move-Item -LiteralPath $record.Backup -Destination $record.Destination
+            try {
+                Assert-PathIdentity -Path $record.Backup -Expected $record.BackupIdentity -Purpose "backup"
+                Move-Item -LiteralPath $record.Backup -Destination $record.Destination
+            } catch {
+                Write-Warning "Could not safely restore backup $($record.Backup): $($_.Exception.Message)"
+            }
         }
     }
 }
 
+Initialize-Python
+if (-not (Test-Path -LiteralPath $script:ValidatorPath -PathType Leaf)) {
+    throw "Packaged validator is missing: $script:ValidatorPath"
+}
 if ([string]::IsNullOrWhiteSpace($SourceRoot)) {
     $SourceRoot = $PSScriptRoot
 }
-$sourceRootPath = Resolve-ExistingFileSystemDirectory -Path $SourceRoot
-$skillSource = Join-Path $sourceRootPath "skills/ultra-loop"
-$commandSource = Join-Path $sourceRootPath "commands/ultra-loop.md"
-Assert-SkillLayout -SkillPath $skillSource
-if (-not (Test-Path -LiteralPath $commandSource -PathType Leaf)) {
-    throw "Required command shim is missing: $commandSource"
-}
+$sourceRootPath = Resolve-ExistingFileSystemDirectory -Path $SourceRoot -Recursive
+$sourceIdentity = Get-PathIdentity -Path $sourceRootPath
+$skillSource = Join-Path (Join-Path $sourceRootPath "skills") "ultra-loop"
+$commandSource = Join-Path (Join-Path $sourceRootPath "commands") "ultra-loop.md"
+$validated = Invoke-PackageValidator -Arguments @(
+    "validate", "--skill-root", $skillSource, "--command-shim", $commandSource
+)
+$null = $validated
 
 $claudeRoot = Resolve-FileSystemTargetPath -Path $ClaudeConfigDir
 $codexRoot = Resolve-FileSystemTargetPath -Path $CodexHome
@@ -153,15 +305,20 @@ $claudeCommandParent = Join-Path $claudeRoot "commands"
 $claudeSkillDestination = Join-Path $claudeSkillParent "ultra-loop"
 $codexSkillDestination = Join-Path $codexSkillParent "ultra-loop"
 $commandDestination = Join-Path $claudeCommandParent "ultra-loop.md"
+$destinations = @($claudeSkillDestination, $codexSkillDestination, $commandDestination)
+Assert-DisjointPaths -Source $sourceRootPath -Destinations $destinations
 
 if ($DryRun) {
+    Write-Host "Dry run: source package passed semantic validation."
     Write-Host "Dry run: would install $skillSource to $claudeSkillDestination and $codexSkillDestination"
     Write-Host "Dry run: would promote staged command to $commandDestination"
-    foreach ($destination in @($claudeSkillDestination, $codexSkillDestination, $commandDestination)) {
+    foreach ($destination in $destinations) {
         if (Test-Path -LiteralPath $destination) {
             Write-Host "Dry run: would back up $destination to $(Get-BackupPath -Destination $destination)"
         }
     }
+    Write-Host 'Invoke with Claude: /ultra-loop'
+    Write-Host 'Invoke with Codex: $ultra-loop <task>'
     return
 }
 
@@ -169,14 +326,20 @@ if (-not $PSCmdlet.ShouldProcess($sourceRootPath, "Install ultra-loop for Claude
     return
 }
 
-$stages = [System.Collections.Generic.List[string]]::new()
+$stages = [System.Collections.Generic.List[object]]::new()
 $promotions = [System.Collections.Generic.List[object]]::new()
-$claudeStage = $null
-$codexStage = $null
-$commandStage = $null
+$createdParents = [System.Collections.Generic.List[object]]::new()
+$parentRecords = @{}
+$succeeded = $false
 try {
     foreach ($parent in @($claudeSkillParent, $codexSkillParent, $claudeCommandParent)) {
-        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+        if (-not $parentRecords.ContainsKey($parent)) {
+            New-TrackedDirectory -Path $parent -CreatedParents $createdParents
+            $parentRecords[$parent] = [pscustomobject]@{
+                Path = $parent
+                Identity = Get-PathIdentity -Path $parent
+            }
+        }
     }
     $claudeStage = New-StagedDirectory -DestinationParent $claudeSkillParent
     $stages.Add($claudeStage)
@@ -184,17 +347,22 @@ try {
     $codexStage = New-StagedDirectory -DestinationParent $codexSkillParent
     $stages.Add($codexStage)
     Copy-SkillToStage -SkillSource $skillSource -Stage $codexStage
-    $commandStage = Join-Path $claudeCommandParent (".ultra-loop.command.stage-" + [guid]::NewGuid().ToString("N"))
-    New-Item -ItemType File -Path $commandStage | Out-Null
+    $commandStage = New-StagedFile -DestinationParent $claudeCommandParent
     $stages.Add($commandStage)
-    Copy-Item -LiteralPath $commandSource -Destination $commandStage -Force
-    if (-not (Test-Path -LiteralPath $commandStage -PathType Leaf)) {
-        throw "Failed to stage command shim: $commandStage"
+    Copy-Item -LiteralPath $commandSource -Destination $commandStage.Path -Force
+    $commandStage.Identity = Get-PathIdentity -Path $commandStage.Path
+
+    foreach ($stage in @($claudeStage, $codexStage)) {
+        $validated = Invoke-PackageValidator -Arguments @(
+            "validate", "--skill-root", $stage.Path, "--command-shim", $commandStage.Path
+        )
+        $null = $validated
     }
 
-    Promote-StagedItem -Stage $claudeStage -Destination $claudeSkillDestination -Promotions $promotions -Stages $stages
-    Promote-StagedItem -Stage $codexStage -Destination $codexSkillDestination -Promotions $promotions -Stages $stages
-    Promote-StagedItem -Stage $commandStage -Destination $commandDestination -Promotions $promotions -Stages $stages
+    Promote-StagedItem -Stage $claudeStage -Destination $claudeSkillDestination -ParentRecord $parentRecords[$claudeSkillParent] -SourcePath $sourceRootPath -SourceIdentity $sourceIdentity -Promotions $promotions -Stages $stages
+    Promote-StagedItem -Stage $codexStage -Destination $codexSkillDestination -ParentRecord $parentRecords[$codexSkillParent] -SourcePath $sourceRootPath -SourceIdentity $sourceIdentity -Promotions $promotions -Stages $stages
+    Promote-StagedItem -Stage $commandStage -Destination $commandDestination -ParentRecord $parentRecords[$claudeCommandParent] -SourcePath $sourceRootPath -SourceIdentity $sourceIdentity -Promotions $promotions -Stages $stages
+    $succeeded = $true
 }
 catch {
     Restore-Promotions -Promotions $promotions
@@ -202,14 +370,23 @@ catch {
 }
 finally {
     foreach ($stage in @($stages)) {
-        if ($stage -and (Test-Path -LiteralPath $stage)) {
-            Remove-Item -LiteralPath $stage -Recurse -Force
+        if ($stage -and (Test-Path -LiteralPath $stage.Path)) {
+            $currentIdentity = $null
+            try { $currentIdentity = Get-PathIdentity -Path $stage.Path } catch { }
+            if ($currentIdentity -eq $stage.Identity) {
+                Remove-Item -LiteralPath $stage.Path -Recurse -Force
+            } else {
+                Write-Warning "Preserving stage whose identity changed: $($stage.Path)"
+            }
         }
+    }
+    if (-not $succeeded) {
+        Remove-CreatedParents -CreatedParents $createdParents
     }
 }
 
 Write-Host "Installed Claude skill: $claudeSkillDestination"
 Write-Host "Installed Claude command: $commandDestination"
 Write-Host "Installed Codex skill: $codexSkillDestination"
-Write-Host "Invoke with Claude: /ultra-loop"
-Write-Host "Invoke with Codex: use the ultra-loop skill from `$CODEX_HOME/skills."
+Write-Host 'Invoke with Claude: /ultra-loop'
+Write-Host 'Invoke with Codex: $ultra-loop <task>'

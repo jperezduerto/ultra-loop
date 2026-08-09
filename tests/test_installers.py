@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -15,6 +16,8 @@ REPO = Path(__file__).resolve().parents[1]
 
 def available_powershells() -> tuple[str, ...]:
     """Return each distinct installed PowerShell engine for installer contracts."""
+    if os.name != "nt":
+        return ()
     engines: list[str] = []
     for name in ("pwsh", "powershell.exe", "powershell"):
         candidate = shutil.which(name)
@@ -122,6 +125,62 @@ class InstallerContractTests(unittest.TestCase):
             check=True,
         )
 
+    def copy_source(self, root: Path) -> Path:
+        source = root / "source"
+        shutil.copytree(
+            REPO / "skills",
+            source / "skills",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        shutil.copytree(REPO / "commands", source / "commands")
+        return source
+
+    def run_powershell_source(
+        self, source: Path, root: Path, *extra: str, check: bool = False
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                self.active_powershell,
+                "-NoProfile",
+                "-File",
+                str(REPO / "install.ps1"),
+                "-SourceRoot",
+                str(source),
+                "-ClaudeConfigDir",
+                str(root / "claude"),
+                "-CodexHome",
+                str(root / "codex"),
+                *extra,
+            ],
+            text=True,
+            capture_output=True,
+            check=check,
+        )
+
+    def run_bash_source(
+        self, source: Path, root: Path, *extra: str, check: bool = False,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        if BASH is None:
+            self.skipTest("Bash is unavailable")
+        return subprocess.run(
+            [
+                BASH,
+                str(REPO / "install.sh"),
+                "--source-root",
+                str(source),
+                "--claude-dir",
+                str(root / "claude"),
+                "--codex-dir",
+                str(root / "codex"),
+                *extra,
+            ],
+            text=True,
+            capture_output=True,
+            check=check,
+            env=env,
+        )
+
     def assert_installed(self, root: Path) -> None:
         self.assertTrue((root / "claude" / "skills" / "ultra-loop" / "SKILL.md").is_file())
         self.assertTrue((root / "claude" / "commands" / "ultra-loop.md").is_file())
@@ -191,6 +250,8 @@ exit $LASTEXITCODE
             )
             self.assertNotEqual(0, completed.returncode)
             self.assertFalse(list(root.rglob(".ultra-loop.stage-*")))
+            self.assertFalse((root / "claude").exists())
+            self.assertFalse((root / "codex").exists())
 
     def test_powershell_dry_run_makes_no_changes(self) -> None:
         """A mistaken mutation in preview mode creates a temporary host directory."""
@@ -199,6 +260,16 @@ exit $LASTEXITCODE
             self.run_powershell(root, "-DryRun")
             self.assertFalse((root / "claude").exists())
             self.assertFalse((root / "codex").exists())
+
+    def test_powershell_output_prints_exact_invocations_in_normal_and_dry_run(self) -> None:
+        """Generic Codex guidance hides the host's required native invocation syntax."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for extra in ((), ("-DryRun",)):
+                with self.subTest(extra=extra):
+                    completed = self.run_powershell(root, *extra)
+                    self.assertIn("Invoke with Claude: /ultra-loop", completed.stdout)
+                    self.assertIn("Invoke with Codex: $ultra-loop <task>", completed.stdout)
 
     def test_powershell_defaults_source_root_to_installer_directory(self) -> None:
         """Requiring an explicit source root breaks the documented direct invocation."""
@@ -396,11 +467,183 @@ exit $LASTEXITCODE
             self.assertFalse((root / "claude").exists())
             self.assertFalse((root / "codex").exists())
 
+    def test_powershell_rejects_semantically_invalid_source_without_mutation(self) -> None:
+        """A malformed source must fail before host parents or backups are created."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = self.copy_source(root)
+            (source / "skills/ultra-loop/SKILL.md").write_text(
+                "not frontmatter\n", encoding="utf-8"
+            )
+            completed = self.run_powershell_source(source, root)
+            self.assertNotEqual(0, completed.returncode)
+            self.assertIn("frontmatter", (completed.stdout + completed.stderr).casefold())
+            self.assertFalse((root / "claude").exists())
+            self.assertFalse((root / "codex").exists())
+
+    def test_powershell_rejects_source_and_destination_overlap(self) -> None:
+        """Installing into the checkout can back up and move the source itself."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = self.copy_source(root)
+            marker = source / "skills/ultra-loop/SKILL.md"
+            before = marker.read_bytes()
+            completed = subprocess.run(
+                [
+                    self.active_powershell, "-NoProfile", "-File", str(REPO / "install.ps1"),
+                    "-SourceRoot", str(source), "-ClaudeConfigDir", str(source),
+                    "-CodexHome", str(root / "codex"),
+                ],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(0, completed.returncode)
+            self.assertIn("overlap", (completed.stdout + completed.stderr).casefold())
+            self.assertEqual(before, marker.read_bytes())
+            self.assertFalse((root / "codex").exists())
+
+    def test_powershell_rejects_duplicate_and_nested_promotion_targets(self) -> None:
+        """Duplicate or nested targets make backup and rollback order destructive."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixtures = (
+                (root / "same", root / "same"),
+                (root / "outer", root / "outer/skills/ultra-loop/nested"),
+            )
+            for claude, codex in fixtures:
+                with self.subTest(claude=claude, codex=codex):
+                    completed = subprocess.run(
+                        [
+                            self.active_powershell, "-NoProfile", "-File",
+                            str(REPO / "install.ps1"), "-SourceRoot", str(REPO),
+                            "-ClaudeConfigDir", str(claude), "-CodexHome", str(codex),
+                            "-DryRun",
+                        ],
+                        text=True, capture_output=True, check=False,
+                    )
+                    self.assertNotEqual(0, completed.returncode)
+                    self.assertIn("overlap", (completed.stdout + completed.stderr).casefold())
+
+    def test_powershell_rejects_corrupted_staged_copy_without_backing_up(self) -> None:
+        """Source-only validation misses corruption introduced during staging."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = root / "claude/skills/ultra-loop"
+            old.mkdir(parents=True)
+            (old / "sentinel.txt").write_text("old", encoding="utf-8")
+            runner = root / "corrupt-copy.ps1"
+            runner.write_text(
+                """function Copy-Item {{
+    param([string]$LiteralPath, [string]$Destination, [switch]$Recurse, [switch]$Force)
+    Microsoft.PowerShell.Management\\Copy-Item @PSBoundParameters
+    if ($Destination -like '*.ultra-loop.stage-*' -and $LiteralPath -like '*SKILL.md') {{
+        Set-Content -LiteralPath (Join-Path $Destination 'SKILL.md') -Value 'broken stage'
+    }}
+}}
+& '{installer}' -SourceRoot '{source}' -ClaudeConfigDir '{claude}' -CodexHome '{codex}'
+exit $LASTEXITCODE
+""".format(
+                    installer=str(REPO / "install.ps1"), source=str(REPO),
+                    claude=str(root / "claude"), codex=str(root / "codex"),
+                ),
+                encoding="utf-8",
+            )
+            completed = subprocess.run(
+                [self.active_powershell, "-NoProfile", "-File", str(runner)],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(0, completed.returncode)
+            self.assertEqual("old", (old / "sentinel.txt").read_text(encoding="utf-8"))
+            self.assertFalse(list(old.parent.glob("ultra-loop.backup-*")))
+
+    def test_powershell_rejects_reparse_source_and_destination_parent(self) -> None:
+        """A junction alias must not bypass source or destination identity checks."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = self.copy_source(root)
+            source_alias = root / "source-alias"
+            real_destination = root / "real-destination"
+            real_destination.mkdir()
+            destination_alias = root / "destination-alias"
+            for link, target in (
+                (source_alias, source),
+                (destination_alias, real_destination),
+            ):
+                completed = subprocess.run(
+                    ["cmd.exe", "/c", "mklink", "/J", str(link), str(target)],
+                    text=True, capture_output=True, check=False,
+                )
+                if completed.returncode != 0:
+                    self.skipTest("Junction creation is unavailable")
+
+            completed = self.run_powershell_source(source_alias, root / "source-case")
+            self.assertNotEqual(0, completed.returncode)
+            self.assertIn("reparse", (completed.stdout + completed.stderr).casefold())
+            completed = subprocess.run(
+                [
+                    self.active_powershell, "-NoProfile", "-File", str(REPO / "install.ps1"),
+                    "-SourceRoot", str(REPO), "-ClaudeConfigDir", str(destination_alias),
+                    "-CodexHome", str(root / "codex"),
+                ],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(0, completed.returncode)
+            self.assertIn("reparse", (completed.stdout + completed.stderr).casefold())
+            self.assertFalse((real_destination / "skills").exists())
+
+    def test_powershell_rollback_preserves_concurrent_destination_replacement(self) -> None:
+        """Path-only rollback would delete an object another process installed concurrently."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.run_powershell(root)
+            old = root / "claude/skills/ultra-loop/sentinel.txt"
+            old.write_text("old claude", encoding="utf-8")
+            runner = root / "concurrent-replacement.ps1"
+            runner.write_text(
+                """$global:ultraLoopMoveCount = 0
+function Move-Item {{
+    param([string]$LiteralPath, [string]$Destination)
+    $global:ultraLoopMoveCount++
+    if ($global:ultraLoopMoveCount -eq 6) {{ throw 'injected later failure' }}
+    Microsoft.PowerShell.Management\\Move-Item -LiteralPath $LiteralPath -Destination $Destination
+    if ($global:ultraLoopMoveCount -eq 4) {{
+        Microsoft.PowerShell.Management\\Move-Item -LiteralPath '{claude_skill}' -Destination '{displaced}'
+        New-Item -ItemType Directory -Path '{claude_skill}' | Out-Null
+        Set-Content -LiteralPath '{replacement}' -Value 'concurrent owner'
+    }}
+}}
+& '{installer}' -SourceRoot '{source}' -ClaudeConfigDir '{claude}' -CodexHome '{codex}'
+exit $LASTEXITCODE
+""".format(
+                    claude_skill=str(root / "claude/skills/ultra-loop"),
+                    displaced=str(root / "displaced-installer-copy"),
+                    replacement=str(root / "claude/skills/ultra-loop/concurrent.txt"),
+                    installer=str(REPO / "install.ps1"), source=str(REPO),
+                    claude=str(root / "claude"), codex=str(root / "codex"),
+                ),
+                encoding="utf-8",
+            )
+            completed = subprocess.run(
+                [self.active_powershell, "-NoProfile", "-File", str(runner)],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(0, completed.returncode)
+            concurrent = root / "claude/skills/ultra-loop/concurrent.txt"
+            self.assertTrue(concurrent.is_file(), completed.stdout + completed.stderr)
+            self.assertEqual(
+                "concurrent owner",
+                concurrent.read_text(encoding="utf-8").strip(),
+            )
+            backups = list((root / "claude/skills").glob("ultra-loop.backup-*"))
+            self.assertEqual("old claude", (backups[0] / "sentinel.txt").read_text(encoding="utf-8"))
+
     def test_bash_installs_both_hosts_and_command(self) -> None:
         """Missing Unix copy/move logic leaves either host's required artifact absent."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self.run_bash(root)
+            try:
+                self.run_bash(root)
+            except subprocess.CalledProcessError as error:
+                self.fail((error.stdout or "") + (error.stderr or ""))
             self.assert_installed(root)
 
     def test_bash_dry_run_makes_no_changes(self) -> None:
@@ -410,6 +653,16 @@ exit $LASTEXITCODE
             self.run_bash(root, "--dry-run")
             self.assertFalse((root / "claude").exists())
             self.assertFalse((root / "codex").exists())
+
+    def test_bash_output_prints_exact_invocations_in_normal_and_dry_run(self) -> None:
+        """Both Bash modes must report the exact Claude and Codex entry points."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for extra in ((), ("--dry-run",)):
+                with self.subTest(extra=extra):
+                    completed = self.run_bash(root, *extra)
+                    self.assertIn("Invoke with Claude: /ultra-loop", completed.stdout)
+                    self.assertIn("Invoke with Codex: $ultra-loop <task>", completed.stdout)
 
     def test_bash_second_install_creates_exact_skill_backup(self) -> None:
         """Replacing a Unix skill in place loses an existing user file."""
@@ -465,6 +718,134 @@ exit $LASTEXITCODE
             self.assertIn("SKILL.md", completed.stderr)
             self.assertFalse((root / "claude").exists())
             self.assertFalse((root / "codex").exists())
+
+    def test_bash_rejects_semantically_invalid_source_without_mutation(self) -> None:
+        """Bash must validate source semantics before making destination parents."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = self.copy_source(root)
+            (source / "skills/ultra-loop/scripts/run_state.py").write_text(
+                "def invalid(:\n", encoding="utf-8"
+            )
+            completed = self.run_bash_source(source, root)
+            self.assertNotEqual(0, completed.returncode)
+            self.assertIn("python", completed.stderr.casefold())
+            self.assertFalse((root / "claude").exists())
+            self.assertFalse((root / "codex").exists())
+
+    def test_bash_rejects_source_and_destination_overlap(self) -> None:
+        """Bash must never stage over or below the selected source checkout."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = self.copy_source(root)
+            before = (source / "skills/ultra-loop/SKILL.md").read_bytes()
+            completed = subprocess.run(
+                [
+                    BASH, str(REPO / "install.sh"), "--source-root", str(source),
+                    "--claude-dir", str(source), "--codex-dir", str(root / "codex"),
+                ],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(0, completed.returncode)
+            self.assertIn("overlap", completed.stderr.casefold())
+            self.assertEqual(before, (source / "skills/ultra-loop/SKILL.md").read_bytes())
+            self.assertFalse((root / "codex").exists())
+
+    def test_bash_rejects_duplicate_and_nested_promotion_targets(self) -> None:
+        """Bash promotion targets must be pairwise disjoint."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixtures = (
+                (root / "same", root / "same"),
+                (root / "outer", root / "outer/skills/ultra-loop/nested"),
+            )
+            for claude, codex in fixtures:
+                with self.subTest(claude=claude, codex=codex):
+                    completed = subprocess.run(
+                        [
+                            BASH, str(REPO / "install.sh"), "--source-root", str(REPO),
+                            "--claude-dir", str(claude), "--codex-dir", str(codex),
+                            "--dry-run",
+                        ],
+                        text=True, capture_output=True, check=False,
+                    )
+                    self.assertNotEqual(0, completed.returncode)
+                    self.assertIn("overlap", completed.stderr.casefold())
+
+    def test_bash_rejects_symlink_source_and_destination_parent(self) -> None:
+        """Following aliases invalidates the path identities checked before promotion."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = self.copy_source(root)
+            source_alias = root / "source-alias"
+            source_alias.symlink_to(source, target_is_directory=True)
+            completed = self.run_bash_source(source_alias, root)
+            self.assertNotEqual(0, completed.returncode)
+            self.assertIn("symlink", completed.stderr.casefold())
+
+            real = root / "real-claude"
+            real.mkdir()
+            alias = root / "claude-alias"
+            alias.symlink_to(real, target_is_directory=True)
+            completed = subprocess.run(
+                [
+                    BASH, str(REPO / "install.sh"), "--source-root", str(REPO),
+                    "--claude-dir", str(alias), "--codex-dir", str(root / "codex"),
+                ],
+                text=True, capture_output=True, check=False,
+            )
+            self.assertNotEqual(0, completed.returncode)
+            self.assertIn("symlink", completed.stderr.casefold())
+            self.assertFalse((real / "skills").exists())
+
+    def test_bash_rejects_corrupted_staged_copy_without_backing_up(self) -> None:
+        """Bash must semantically validate every staged copy before the first backup."""
+        if BASH is None:
+            self.skipTest("Bash is unavailable")
+        real_cp = shutil.which("cp")
+        self.assertIsNotNone(real_cp)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = root / "claude/skills/ultra-loop"
+            old.mkdir(parents=True)
+            (old / "sentinel.txt").write_text("old", encoding="utf-8")
+            tools = root / "tools"
+            tools.mkdir()
+            copy = tools / "cp"
+            copy.write_text(
+                "#!/usr/bin/env bash\n"
+                f"'{real_cp}' \"$@\"\n"
+                "destination=${@: -1}\n"
+                "if [[ $destination == *.ultra-loop.stage.*/* ]]; then :; fi\n"
+                "if [[ $destination == *.ultra-loop.stage.* || $destination == *.ultra-loop.stage.*/ ]]; then\n"
+                "  printf '%s\\n' 'broken stage' > \"${destination%/}/SKILL.md\"\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            copy.chmod(0o755)
+            environment = os.environ | {"PATH": str(tools) + os.pathsep + os.environ["PATH"]}
+            completed = self.run_bash_source(REPO, root, env=environment)
+            self.assertNotEqual(0, completed.returncode)
+            self.assertEqual("old", (old / "sentinel.txt").read_text(encoding="utf-8"))
+            self.assertFalse(list(old.parent.glob("ultra-loop.backup-*")))
+
+    @unittest.skipIf(os.name == "nt", "Linux discovery regression")
+    def test_bash_linux_discovery_ignores_fake_pwsh(self) -> None:
+        """A Linux PATH containing pwsh must not collect Windows installer cases."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake = root / "pwsh"
+            fake.write_text("#!/usr/bin/env bash\nexit 97\n", encoding="utf-8")
+            fake.chmod(0o755)
+            environment = os.environ | {"PATH": str(root) + os.pathsep + os.environ["PATH"]}
+            completed = subprocess.run(
+                [
+                    sys.executable, "-c",
+                    "import tests.test_installers as m; print(m.POWERSHELLS)",
+                ],
+                cwd=REPO, text=True, capture_output=True, check=True, env=environment,
+            )
+            self.assertEqual("()", completed.stdout.strip())
 
     def test_bash_preserves_neighboring_skill(self) -> None:
         """A broad Bash cleanup of the skills parent would delete unrelated content."""
@@ -536,6 +917,8 @@ exit $LASTEXITCODE
             self.assertEqual(89, completed.returncode)
             self.assertFalse(list(root.rglob(".ultra-loop.stage.*")))
             self.assertFalse(list(root.rglob(".ultra-loop.command.stage.*")))
+            self.assertFalse((root / "claude").exists())
+            self.assertFalse((root / "codex").exists())
 
     def test_bash_rolls_back_failed_promotion_and_cleans_stages(self) -> None:
         """A later Bash promotion failure must restore old skills and command exactly."""
@@ -578,6 +961,51 @@ exit $LASTEXITCODE
             self.assertFalse(list(root.rglob(".ultra-loop.stage.*")))
             self.assertFalse(list(root.rglob(".ultra-loop.command.stage.*")))
 
+    def test_bash_rollback_preserves_concurrent_destination_replacement(self) -> None:
+        """Bash rollback must bind removal to the exact promoted inode."""
+        if BASH is None:
+            self.skipTest("Bash is unavailable")
+        real_mv = shutil.which("mv")
+        self.assertIsNotNone(real_mv)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.run_bash(root)
+            (root / "claude/skills/ultra-loop/sentinel.txt").write_text(
+                "old claude", encoding="utf-8"
+            )
+            tools = root / "tools"
+            tools.mkdir()
+            counter = root / "mv-count"
+            mover = tools / "mv"
+            mover.write_text(
+                "#!/usr/bin/env bash\n"
+                "count=0; [[ -f $ULTRA_LOOP_MV_COUNT ]] && count=$(cat $ULTRA_LOOP_MV_COUNT)\n"
+                "count=$((count + 1)); printf '%s' $count > $ULTRA_LOOP_MV_COUNT\n"
+                "[[ $count -eq 6 ]] && exit 89\n"
+                f"'{real_mv}' \"$@\"\n"
+                "if [[ $count -eq 4 ]]; then\n"
+                f"  '{real_mv}' \"$ULTRA_LOOP_CLAUDE_SKILL\" \"$ULTRA_LOOP_DISPLACED\"\n"
+                "  mkdir \"$ULTRA_LOOP_CLAUDE_SKILL\"\n"
+                "  printf '%s' 'concurrent owner' > \"$ULTRA_LOOP_CLAUDE_SKILL/concurrent.txt\"\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            mover.chmod(0o755)
+            environment = os.environ | {
+                "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+                "ULTRA_LOOP_MV_COUNT": str(counter),
+                "ULTRA_LOOP_CLAUDE_SKILL": str(root / "claude/skills/ultra-loop"),
+                "ULTRA_LOOP_DISPLACED": str(root / "displaced-installer-copy"),
+            }
+            completed = self.run_bash_source(REPO, root, env=environment)
+            self.assertEqual(89, completed.returncode)
+            self.assertEqual(
+                "concurrent owner",
+                (root / "claude/skills/ultra-loop/concurrent.txt").read_text(encoding="utf-8"),
+            )
+            backups = list((root / "claude/skills").glob("ultra-loop.backup-*"))
+            self.assertEqual("old claude", (backups[0] / "sentinel.txt").read_text(encoding="utf-8"))
+
 
 def load_tests(
     loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: str | None
@@ -588,15 +1016,15 @@ def load_tests(
     powershell_tests = [name for name in method_names if "powershell" in name]
     bash_tests = [name for name in method_names if name.startswith("test_bash_")]
     suite = unittest.TestSuite()
-    engines = POWERSHELLS or (None,)
-    for engine in engines:
+    for engine in POWERSHELLS:
         test_case = type(
             f"InstallerContractTests_{Path(engine).stem if engine else 'unavailable'}",
             (InstallerContractTests,),
             {"powershell_engine": engine},
         )
         suite.addTests(test_case(name) for name in powershell_tests)
-    suite.addTests(InstallerContractTests(name) for name in bash_tests)
+    if os.name != "nt":
+        suite.addTests(InstallerContractTests(name) for name in bash_tests)
     return suite
 
 

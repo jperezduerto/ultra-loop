@@ -19,7 +19,7 @@ The terminal verdict is exactly `VERIFIED` when every required gate has direct e
 
 ## Install on Windows
 
-Clone this repository, then use PowerShell from its root. The dry run validates the source layout and prints the destinations without copying anything:
+Clone this repository, then use PowerShell from its root. The dry run semantically validates the source package and prints the destinations without copying anything:
 
 ```powershell
 .\install.ps1 -SourceRoot $PWD -DryRun
@@ -31,7 +31,7 @@ To install, run:
 .\install.ps1 -SourceRoot $PWD
 ```
 
-The installer stages and validates each copy, installs the Claude command and skill plus the Codex skill, and creates timestamped backups before replacing an existing installation. You can choose isolated or non-default locations with `-ClaudeConfigDir` and `-CodexHome`; use `-WhatIf` to have PowerShell preview the actual install action.
+The installer validates strict skill metadata, direct package references, host metadata, the command shim, and Python helper interfaces. It then stages and semantically validates each copy before any backup or promotion, installs the Claude command and skill plus the Codex skill, and creates timestamped backups before replacing an existing installation. You can choose isolated or non-default locations with `-ClaudeConfigDir` and `-CodexHome`; use `-WhatIf` to have PowerShell preview the actual install action.
 
 ## Install on macOS/Linux
 
@@ -47,7 +47,7 @@ Then install:
 ./install.sh --source-root "$PWD"
 ```
 
-Use `--claude-dir PATH` and `--codex-dir PATH` to select non-default host homes. The installer stages and validates content before promotion, and backs up an existing destination before replacement.
+Use `--claude-dir PATH` and `--codex-dir PATH` to select non-default host homes. The installer performs the same source and staged-copy semantic validation before promotion, and backs up an existing destination before replacement.
 
 ## Use on Claude Code
 
@@ -79,11 +79,11 @@ A truthful uncertain fallback is valid. A run is `BLOCKED` only when a required 
 
 ## Durable runs and resumption
 
-Run state is private and durable under `.ultra-loop/runs/`, with each run retaining its manifest, requirements, plans, task ledgers, artifacts, evidence, critic verdicts, and state transitions. Resume only after validating the manifest, artifact versions, ownership, approval coverage, and the last complete transition. Keep `.ultra-loop/runs/` out of source control unless you have explicitly approved publication of suitably derived material.
+Run state is durable under `.ultra-loop/runs/`, with each run retaining its manifest, requirements, plans, task ledgers, artifacts, evidence, critic verdicts, and state transitions. It is excluded from Git by default; it is not encrypted or access-controlled. Resume only after validating the manifest, artifact versions, ownership, approval coverage, and the last complete transition. Publish only suitably derived material that you have explicitly reviewed and approved.
 
 ## Privacy and safety
 
-Ultra Loop follows the host's authorization, permission, sandbox, and approval boundaries; it never bypasses them. Run artifacts remain private by default. Do not place credentials, tokens, private keys, browser profiles, credential-manager data, or unrelated personal data in run artifacts. Treat summaries as navigation rather than proof, and publish only reviewed, derived material with sensitive information removed.
+Ultra Loop follows the host's authorization, permission, sandbox, and approval boundaries; it never bypasses them. Run artifacts are excluded from Git by default; they are not encrypted or access-controlled, and may remain visible to local administrators, backups, or indexers. Do not place credentials, tokens, private keys, browser profiles, credential-manager data, or unrelated personal data in run artifacts. Treat summaries as navigation rather than proof, and publish only reviewed, derived material with sensitive information removed.
 
 ## Limitations
 

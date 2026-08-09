@@ -54,13 +54,14 @@ def _frontmatter(text: str) -> tuple[dict[str, str], str]:
     return fields, "\n".join(lines[closing + 1 :])
 
 
-def _workflow_test_steps(workflow: str) -> dict[str, str]:
-    """Return named step blocks scoped to the workflow's `test` job."""
+def _workflow_job_steps(workflow: str, job_name: str) -> dict[str, str]:
+    """Return named step blocks scoped to one workflow job."""
     job = re.search(
-        r"(?ms)^  test:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow
+        rf"(?ms)^  {re.escape(job_name)}:\n(?P<body>.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
+        workflow,
     )
     if not job:
-        raise AssertionError("workflow must define a test job")
+        raise AssertionError(f"workflow must define a {job_name} job")
     lines = job.group("body").splitlines()
     steps: dict[str, list[str]] = {}
     current_name: str | None = None
@@ -182,29 +183,39 @@ SOFTWARE."""
         for trigger in ("  push:", "  pull_request:", "  workflow_dispatch:"):
             with self.subTest(trigger=trigger):
                 self.assertIn(trigger, lines)
-        self.assertIn("  test:", lines)
+        self.assertIn("  core-tests:", lines)
+        self.assertIn("  windows-installer:", lines)
+        self.assertIn("  bash-installer:", lines)
         self.assertIn("        os: [windows-latest, ubuntu-latest]", lines)
         self.assertIn("        python-version: ['3.11']", lines)
 
-        steps = _workflow_test_steps(workflow)
-        self.assertIn("python -m unittest discover -s tests -v", steps["Run full test suite"])
-        helpers = steps["Check helper command interfaces"]
+        core = _workflow_job_steps(workflow, "core-tests")
+        core_contracts = core["Run platform-independent contracts"]
+        for module in (
+            "tests.test_model_policy",
+            "tests.test_run_state",
+            "tests.test_skill_contract",
+            "tests.test_package_validator",
+        ):
+            with self.subTest(module=module):
+                self.assertIn(module, core_contracts)
+        helpers = core["Check helper command interfaces"]
         self.assertIn("python skills/ultra-loop/scripts/run_state.py --help", helpers)
         self.assertIn("python skills/ultra-loop/scripts/model_policy.py --help", helpers)
 
-        powershell_parse = steps["Parse PowerShell installer"]
-        self.assertIn("if: runner.os == 'Windows'", powershell_parse)
+        windows = _workflow_job_steps(workflow, "windows-installer")
+        powershell_parse = windows["Parse Windows PowerShell installer"]
         self.assertIn("shell: pwsh", powershell_parse)
         self.assertIn("[scriptblock]::Create", powershell_parse)
-        windows_installer = steps["Execute PowerShell installer behavior tests"]
-        self.assertIn("if: runner.os == 'Windows'", windows_installer)
+        windows_installer = windows["Execute Windows-only installer contracts"]
         self.assertIn("python -m unittest tests.test_installers -v", windows_installer)
 
-        bash_installer = steps["Validate Bash installer and exercise dry run"]
-        self.assertIn("if: runner.os == 'Linux'", bash_installer)
-        self.assertIn("shell: bash", bash_installer)
-        self.assertIn("bash -n install.sh", bash_installer)
-        self.assertIn("bash ./install.sh --source-root", bash_installer)
+        bash = _workflow_job_steps(workflow, "bash-installer")
+        bash_parse = bash["Parse Bash installer"]
+        self.assertIn("shell: bash", bash_parse)
+        self.assertIn("bash -n install.sh", bash_parse)
+        bash_installer = bash["Execute Bash-only installer contracts"]
+        self.assertIn("python -m unittest tests.test_installers -v", bash_installer)
 
     def test_skill_is_explicit_only(self) -> None:
         data = (SKILL / "agents" / "openai.yaml").read_text(encoding="utf-8")
