@@ -4,10 +4,11 @@ set -euo pipefail
 source_root=""
 claude_dir="${HOME}/.claude"
 codex_dir="${CODEX_HOME:-${HOME}/.codex}"
+hermes_dir=""
 dry_run=false
 
 usage() {
-  printf '%s\n' "Usage: $0 --source-root PATH [--claude-dir PATH] [--codex-dir PATH] [--dry-run]"
+  printf '%s\n' "Usage: $0 --source-root PATH [--claude-dir PATH] [--codex-dir PATH] [--hermes-dir PATH] [--dry-run]"
 }
 
 while (($#)); do
@@ -15,6 +16,7 @@ while (($#)); do
     --source-root) (($# >= 2)) || { usage >&2; exit 2; }; source_root="$2"; shift 2 ;;
     --claude-dir) (($# >= 2)) || { usage >&2; exit 2; }; claude_dir="$2"; shift 2 ;;
     --codex-dir) (($# >= 2)) || { usage >&2; exit 2; }; codex_dir="$2"; shift 2 ;;
+    --hermes-dir) (($# >= 2)) || { usage >&2; exit 2; }; hermes_dir="$2"; shift 2 ;;
     --dry-run) dry_run=true; shift ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
@@ -137,7 +139,15 @@ claude_command_parent="$claude_dir/commands"
 claude_destination="$claude_skill_parent/ultra-loop"
 codex_destination="$codex_skill_parent/ultra-loop"
 command_destination="$claude_command_parent/ultra-loop.md"
+hermes_destination=""
+if [[ -n "$hermes_dir" ]]; then
+  hermes_dir="$(safe_target_path "$hermes_dir")"
+  hermes_destination="$hermes_dir/skills/ultra-loop"
+fi
 destinations=("$claude_destination" "$codex_destination" "$command_destination")
+if [[ -n "$hermes_destination" ]]; then
+  destinations+=("$hermes_destination")
+fi
 assert_disjoint_paths "$source_root" "${destinations[@]}"
 
 backup_path() {
@@ -155,6 +165,9 @@ if [[ "$dry_run" == true ]]; then
   printf '%s\n' 'Dry run: source package passed semantic validation.'
   printf 'Dry run: would install %s to %s and %s\n' "$skill_source" "$claude_destination" "$codex_destination"
   printf 'Dry run: would promote staged command to %s\n' "$command_destination"
+  if [[ -n "$hermes_destination" ]]; then
+    printf 'Dry run: would install %s to %s\n' "$skill_source" "$hermes_destination"
+  fi
   for destination in "${destinations[@]}"; do
     if [[ -e "$destination" || -L "$destination" ]]; then
       printf 'Dry run: would back up %s to %s\n' "$destination" "$(backup_path "$destination")"
@@ -162,6 +175,9 @@ if [[ "$dry_run" == true ]]; then
   done
   printf '%s\n' 'Invoke with Claude: /ultra-loop'
   printf '%s\n' 'Invoke with Codex: $ultra-loop <task>'
+  if [[ -n "$hermes_destination" ]]; then
+    printf '%s\n' 'Invoke with Hermes: ask for ultra-loop by name (explicit invocation)'
+  fi
   exit 0
 fi
 
@@ -171,6 +187,7 @@ declare -a promotion_backup_ids=() promotion_promoted=() promotion_promoted_ids=
 claude_stage=""; claude_stage_id=""
 codex_stage=""; codex_stage_id=""
 command_stage=""; command_stage_id=""
+hermes_stage=""; hermes_stage_id=""
 
 ensure_directory() {
   local path="$1" probe="$1" parent directory
@@ -243,6 +260,7 @@ on_exit() {
   safe_remove_stage "$claude_stage" "$claude_stage_id"
   safe_remove_stage "$codex_stage" "$codex_stage_id"
   safe_remove_stage "$command_stage" "$command_stage_id"
+  safe_remove_stage "$hermes_stage" "$hermes_stage_id"
   if ((status != 0)); then cleanup_created_parents; fi
   exit "$status"
 }
@@ -291,6 +309,11 @@ ensure_directory "$claude_command_parent"
 claude_parent_id="$(identity "$claude_skill_parent")"
 codex_parent_id="$(identity "$codex_skill_parent")"
 command_parent_id="$(identity "$claude_command_parent")"
+hermes_parent_id=""
+if [[ -n "$hermes_destination" ]]; then
+  ensure_directory "$hermes_dir/skills"
+  hermes_parent_id="$(identity "$hermes_dir/skills")"
+fi
 
 claude_stage="$(mktemp -d "$claude_skill_parent/.ultra-loop.stage.XXXXXX")"
 claude_stage_id="$(identity "$claude_stage")"
@@ -301,12 +324,25 @@ cp -R -- "$skill_source/." "$codex_stage/"
 command_stage="$(mktemp "$claude_command_parent/.ultra-loop.command.stage.XXXXXX")"
 command_stage_id="$(identity "$command_stage")"
 cp -- "$command_source" "$command_stage"
+if [[ -n "$hermes_destination" ]]; then
+  hermes_stage="$(mktemp -d "$hermes_dir/skills/.ultra-loop.stage.XXXXXX")"
+  hermes_stage_id="$(identity "$hermes_stage")"
+  cp -R -- "$skill_source/." "$hermes_stage/"
+fi
 
 claude_stage_digest="$(package_digest "$claude_stage" "$command_stage")"
 codex_stage_digest="$(package_digest "$codex_stage" "$command_stage")"
 if [[ "$claude_stage_digest" != "$source_digest" || "$codex_stage_digest" != "$source_digest" ]]; then
   printf '%s\n' 'A staged package digest does not match the validated source package.' >&2
   exit 1
+fi
+hermes_stage_digest=""
+if [[ -n "$hermes_destination" ]]; then
+  hermes_stage_digest="$(package_digest "$hermes_stage" "$command_stage")"
+  if [[ "$hermes_stage_digest" != "$source_digest" ]]; then
+    printf '%s\n' 'A staged package digest does not match the validated source package.' >&2
+    exit 1
+  fi
 fi
 
 assert_package_digest "$claude_stage" "$command_stage" "$claude_stage_digest" 'Claude staged package before promotion'
@@ -319,15 +355,34 @@ promote_stage "$codex_stage" "$codex_stage_id" "$codex_destination" "$codex_skil
 assert_package_digest "$codex_destination" "$command_stage" "$codex_stage_digest" 'installed Codex skill after promotion'
 codex_stage=""
 
+if [[ -n "$hermes_destination" ]]; then
+  assert_package_digest "$hermes_stage" "$command_stage" "$hermes_stage_digest" 'Hermes staged package before promotion'
+  promote_stage "$hermes_stage" "$hermes_stage_id" "$hermes_destination" "$hermes_dir/skills" "$hermes_parent_id"
+  assert_package_digest "$hermes_destination" "$command_stage" "$hermes_stage_digest" 'installed Hermes skill after promotion'
+  hermes_stage=""
+fi
+
 assert_package_digest "$claude_destination" "$command_stage" "$claude_stage_digest" 'Claude package before command promotion'
 assert_package_digest "$codex_destination" "$command_stage" "$codex_stage_digest" 'Codex package before command promotion'
+if [[ -n "$hermes_destination" ]]; then
+  assert_package_digest "$hermes_destination" "$command_stage" "$hermes_stage_digest" 'Hermes package before command promotion'
+fi
 promote_stage "$command_stage" "$command_stage_id" "$command_destination" "$claude_command_parent" "$command_parent_id"
 assert_package_digest "$claude_destination" "$command_destination" "$claude_stage_digest" 'final installed Claude package'
 assert_package_digest "$codex_destination" "$command_destination" "$codex_stage_digest" 'final installed Codex package'
+if [[ -n "$hermes_destination" ]]; then
+  assert_package_digest "$hermes_destination" "$command_destination" "$hermes_stage_digest" 'final installed Hermes package'
+fi
 command_stage=""
 
 printf 'Installed Claude skill: %s\n' "$claude_destination"
 printf 'Installed Claude command: %s\n' "$command_destination"
 printf 'Installed Codex skill: %s\n' "$codex_destination"
+if [[ -n "$hermes_destination" ]]; then
+  printf 'Installed Hermes skill: %s\n' "$hermes_destination"
+fi
 printf '%s\n' 'Invoke with Claude: /ultra-loop'
 printf '%s\n' 'Invoke with Codex: $ultra-loop <task>'
+if [[ -n "$hermes_destination" ]]; then
+  printf '%s\n' 'Invoke with Hermes: ask for ultra-loop by name (explicit invocation)'
+fi

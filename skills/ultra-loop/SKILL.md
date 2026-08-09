@@ -18,8 +18,8 @@ Run a durable multi-agent protocol. Preserve distinct authorities, require direc
 
 Follow these steps in order:
 
-1. Detect the host and read its runtime overlay: [Codex](references/codex.md) or [Claude](references/claude.md).
-2. Apply [model routing](references/model-routing.md). Run model selection and record an auditable manifest payload containing exposed choices, requests, selections, rationales, fallbacks, and uncertainty.
+1. Detect the host and read its runtime overlay: [Codex](references/codex.md), [Claude](references/claude.md), or [Hermes](references/hermes.md).
+2. Apply [model routing](references/model-routing.md). On Hermes, resolve the lead tier (high-reasoning, higher-cost) and worker tier (economical, lower-cost) and offer those options to the user. Run model selection and record an auditable manifest payload containing exposed choices, requests, selections, rationales, fallbacks, and uncertainty.
 3. Create durable state with the [run-state helper](scripts/run_state.py), passing the model payload. Record every later transition only after its artifact exists.
 4. Spawn the lead interrogator in a separate context. Require the [role contract](references/roles.md) and the `Requirements Specification` in [schemas](references/schemas.md). If it returns a machine-readable question packet, record it with `run_state.py clarify` before surfacing it; this keeps lifecycle state `INTERROGATING` while durably binding the packet, context, and fresh-context recovery strategy. After the answer, the interrogator writes the resulting requirements revision and canonical answer JSON; use `run_state.py answer-clarification` to bind both before planning can resume. A question the supervisor can relay to the user is pending clarification, not a terminal blocker.
 5. After the requirements are versioned and `Remaining unknowns` is empty, spawn the lead orchestrator. Require an `Implementation Plan` or a `Clarification Packet`, never an invented dependency.
@@ -45,3 +45,4 @@ Follow these steps in order:
 - [Model routing](references/model-routing.md)
 - [Codex overlay](references/codex.md)
 - [Claude overlay](references/claude.md)
+- [Hermes overlay](references/hermes.md)

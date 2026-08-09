@@ -297,6 +297,7 @@ SOFTWARE."""
         skill = SKILL_MD.read_text(encoding="utf-8")
         codex = _read("references/codex.md")
         claude = _read("references/claude.md")
+        hermes = _read("references/hermes.md")
         command = (ROOT / "commands" / "ultra-loop.md").read_text(encoding="utf-8")
 
         self.assertIn("explicit `$ultra-loop` or `/ultra-loop` invocation", skill)
@@ -305,6 +306,45 @@ SOFTWARE."""
         self.assertIn("`/ultra-loop <task>`", claude)
         self.assertIn("~/.claude/skills/ultra-loop/SKILL.md", command)
         self.assertIn("$ARGUMENTS", command)
+        self.assertIn("ultra-loop", hermes.lower())
+        self.assertIn("explicit invocation", hermes)
+
+    def test_hermes_overlay_documents_delegation_and_independence(self) -> None:
+        """The Hermes overlay must keep the supervisor/critic independence contract."""
+        hermes = _read("references/hermes.md")
+        self.assertIn("delegate_task", hermes)
+        self.assertIn("supervisor", hermes.lower())
+        self.assertIn("never simulate the roles in one context", hermes)
+        self.assertIn("never continue or reuse a prior critic context", hermes)
+        self.assertIn("`BLOCKED`", hermes)
+
+    def test_hermes_overlay_documents_model_tiers(self) -> None:
+        """The Hermes overlay must offer a low-cost worker tier and a high-reasoning lead tier."""
+        hermes = _read("references/hermes.md")
+        self.assertIn("## Model tiers and selection", hermes)
+        self.assertIn("**lead tier**", hermes)
+        self.assertIn("**worker tier**", hermes)
+        self.assertIn("high-reasoning", hermes)
+        self.assertIn("economical", hermes)
+        self.assertIn("`uncertainty: true`", hermes)
+        self.assertIn("`host-default` is not a model identifier", hermes)
+
+    def test_hermes_overlay_has_clarification_relay(self) -> None:
+        hermes = _read("references/hermes.md")
+        self.assertIn("## Clarification relay", hermes)
+        _assert_contains_in_order(
+            self,
+            hermes,
+            (
+                "supervisor",
+                "persists",
+                "surfaces",
+                "waits",
+                "answer provenance",
+                "interrogator",
+                "reactivates the orchestrator",
+            ),
+        )
 
     def test_roles_remain_separate_and_cannot_be_simulated(self) -> None:
         roles = _read("references/roles.md")
@@ -433,21 +473,26 @@ SOFTWARE."""
         routing = _read("references/model-routing.md")
         codex = _read("references/codex.md")
         claude = _read("references/claude.md")
+        hermes = _read("references/hermes.md")
         self.assertIn("Treat `host-default` as an instruction to omit", routing)
         self.assertIn("Never report an alias or host default as a confirmed", routing)
         self.assertIn("fallbacks", routing)
         self.assertIn("uncertainty", routing)
+        self.assertIn("## Hermes model tiers", routing)
+        self.assertIn("--runtime hermes", routing)
         self.assertIn("Pass a model override only when its exact identifier is listed", codex)
         self.assertIn("record `uncertainty: true`", codex)
         self.assertIn("rolling `opus` alias", claude)
         self.assertIn("rolling `sonnet` alias", claude)
         self.assertIn("record the aliases, fallback rationale, and `uncertainty: true`", claude)
+        self.assertIn("no rolling alias fallback", hermes)
 
     def test_host_safety_policy_applies_to_shared_and_runtime_contracts(self) -> None:
         for relative_path in (
             "SKILL.md",
             "references/codex.md",
             "references/claude.md",
+            "references/hermes.md",
         ):
             with self.subTest(relative_path=relative_path):
                 data = _read(relative_path).lower()

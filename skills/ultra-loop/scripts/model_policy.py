@@ -33,7 +33,7 @@ def select_models(
     selects the lexically smallest normalized identifier and records that the
     decision is uncertain rather than inventing a rank-based rationale.
     """
-    if runtime not in {"codex", "claude"}:
+    if runtime not in {"codex", "claude", "hermes"}:
         raise ValueError(f"unsupported runtime: {runtime}")
     if not isinstance(candidates, list):
         raise ValueError("candidates must be an array of objects")
@@ -259,6 +259,8 @@ def _role_fallback(runtime: str, role: str, inventory_is_empty: bool) -> tuple[s
     if runtime == "claude" and inventory_is_empty:
         alias = "opus" if role == "lead" else "sonnet"
         return alias, "unverified Claude rolling alias fallback"
+    if runtime == "hermes" and inventory_is_empty:
+        return "host-default", "unverified Hermes delegation default fallback"
     runtime_label = "Claude" if runtime == "claude" else "Codex"
     return "host-default", f"unverified {runtime_label} host default fallback"
 
@@ -292,7 +294,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     select = commands.add_parser("select", help="select lead and worker models")
-    select.add_argument("--runtime", required=True, choices=("codex", "claude"))
+    select.add_argument("--runtime", required=True, choices=("codex", "claude", "hermes"))
     select.add_argument("--candidates-json", required=True)
     select.add_argument("--overrides-json")
     select.add_argument("--required-capabilities-json")

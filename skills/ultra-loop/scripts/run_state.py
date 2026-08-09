@@ -882,8 +882,8 @@ def create_run(
     root = root.resolve()
     if not isinstance(task, str) or not task.strip():
         raise ValueError("task must be non-empty")
-    if runtime not in {"codex", "claude"}:
-        raise ValueError("runtime must be codex or claude")
+    if runtime not in {"codex", "claude", "hermes"}:
+        raise ValueError("runtime must be codex, claude, or hermes")
     if not isinstance(models, dict):
         raise ValueError("models must be a JSON object")
     timestamp = now or datetime.now(timezone.utc)
@@ -2135,8 +2135,8 @@ def _validate_unlocked(
             errors.append("manifest run_id does not match run directory")
         if not isinstance(manifest.get("task"), str) or not manifest.get("task", "").strip():
             errors.append("manifest task must be a non-empty string")
-        if manifest.get("runtime") not in {"codex", "claude"}:
-            errors.append("manifest runtime must be codex or claude")
+        if manifest.get("runtime") not in {"codex", "claude", "hermes"}:
+            errors.append("manifest runtime must be codex, claude, or hermes")
         if not isinstance(manifest.get("models"), dict):
             errors.append("manifest models must be a JSON object")
         if _parse_utc(manifest.get("created_at")) is None:
@@ -2546,7 +2546,7 @@ def _build_parser() -> argparse.ArgumentParser:
     init = commands.add_parser("init", help="create a durable run")
     init.add_argument("--project-root", required=True, type=Path)
     init.add_argument("--task", required=True)
-    init.add_argument("--runtime", required=True, choices=("codex", "claude"))
+    init.add_argument("--runtime", required=True, choices=("codex", "claude", "hermes"))
     init.add_argument("--models-json", required=True)
     transition = commands.add_parser("transition", help="record a gated lifecycle transition")
     transition.add_argument("--run-dir", required=True, type=Path)

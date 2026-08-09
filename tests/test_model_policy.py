@@ -136,6 +136,43 @@ class ModelPolicyFallbackTests(unittest.TestCase):
         self.assertEqual(result["worker"], "sonnet")
         self.assertIs(result["uncertainty"], True)
 
+    def test_hermes_empty_inventory_uses_delegation_default_without_alias(self) -> None:
+        """Hermes has no rolling alias; an opaque inventory falls back to the delegation default."""
+        result = select_models("hermes", [])
+        self.assertEqual(result["lead"], "host-default")
+        self.assertEqual(result["worker"], "host-default")
+        self.assertIs(result["uncertainty"], True)
+        self.assertIn("runtime exposed no model inventory", result["fallbacks"])
+        self.assertEqual(result["lead_reason"], "unverified Hermes delegation default fallback")
+        self.assertEqual(result["worker_reason"], "unverified Hermes delegation default fallback")
+
+    def test_hermes_selects_distinct_lead_and_worker_tiers(self) -> None:
+        """On Hermes the lead tier favors quality and the worker tier favors low cost."""
+        candidates = [
+            {"id": "deepseek-v4-flash", "available": True, "quality_rank": 70, "cost_rank": 5, "capabilities": ["reasoning", "coding"]},
+            {"id": "gpt-5.6", "available": True, "quality_rank": 100, "cost_rank": 90, "capabilities": ["reasoning", "coding"]},
+            {"id": "qwen3-coder", "available": True, "quality_rank": 60, "cost_rank": 2, "capabilities": ["reasoning", "coding"]},
+        ]
+        result = select_models("hermes", candidates)
+        self.assertEqual(result["lead"], "gpt-5.6")
+        self.assertEqual(result["worker"], "qwen3-coder")
+        self.assertFalse(result["uncertainty"])
+
+    def test_hermes_rejects_unknown_override(self) -> None:
+        candidates = [{"id": "lead-model", "available": True, "quality_rank": 90, "cost_rank": 50, "capabilities": ["reasoning", "coding"]}]
+        with self.assertRaisesRegex(ValueError, "lead override 'nonexistent' is unavailable"):
+            select_models("hermes", candidates, {"lead": "nonexistent"})
+
+    def test_hermes_known_ineligible_inventory_uses_host_default(self) -> None:
+        result = select_models(
+            "hermes",
+            [{"id": "text-only", "available": True, "capabilities": ["text"]}],
+        )
+        self.assertEqual(result["lead"], "host-default")
+        self.assertEqual(result["worker"], "host-default")
+        self.assertIs(result["uncertainty"], True)
+        self.assertIn("no available capable model", result["fallbacks"])
+
     def test_codex_empty_inventory_uses_host_default_without_inventing_id(self) -> None:
         result = select_models("codex", [])
         self.assertEqual(result["lead"], "host-default")

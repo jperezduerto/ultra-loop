@@ -52,6 +52,14 @@ flowchart TB
 
 The terminal verdict is exactly `VERIFIED` when every required gate has direct evidence, or `BLOCKED` when a required gate cannot be completed. Neither a partial test run nor an unavailable check is an approval.
 
+## Supported hosts
+
+Ultra Loop installs as a portable skill for three hosts:
+
+- **Claude Code** — invoked explicitly as `/ultra-loop <task>` through the installed command shim.
+- **Codex** — invoked explicitly as `$ultra-loop <task>`.
+- **Hermes** — invoked explicitly by asking for Ultra Loop by name (for example, `use ultra-loop for <task>`). Hermes is provider-agnostic and runs any model, so on Hermes Ultra Loop resolves two model tiers: a **lead tier** (high-reasoning, higher-cost model for the interrogator, orchestrator, integration, and final verification) and a **worker tier** (economical, lower-cost model for workers and critics). See [Model selection](#model-selection).
+
 ## Install directly from an agent conversation
 
 Paste the following request into either Codex or Claude Code. It installs Ultra Loop globally for both Codex and Claude Code using the repository's validated installer:
@@ -94,7 +102,7 @@ To install, run:
 .\install.ps1 -SourceRoot $PWD
 ```
 
-The installer validates strict skill metadata, direct package references, host metadata, the command shim, and Python helper interfaces. It then stages and semantically validates each copy before any backup or promotion, installs the Claude command and skill plus the Codex skill, and creates timestamped backups before replacing an existing installation. You can choose isolated or non-default locations with `-ClaudeConfigDir` and `-CodexHome`; use `-WhatIf` to have PowerShell preview the actual install action.
+The installer validates strict skill metadata, direct package references, host metadata, the command shim, and Python helper interfaces. It then stages and semantically validates each copy before any backup or promotion, installs the Claude command and skill plus the Codex skill, and creates timestamped backups before replacing an existing installation. You can choose isolated or non-default locations with `-ClaudeConfigDir` and `-CodexHome`; use `-WhatIf` to have PowerShell preview the actual install action. To also install the Hermes skill, pass `-HermesHome` (for example `-HermesHome (Join-Path $HOME ".hermes")`, or your `$HERMES_HOME` when set).
 
 ## Install on macOS/Linux
 
@@ -110,7 +118,7 @@ Then install:
 ./install.sh --source-root "$PWD"
 ```
 
-Use `--claude-dir PATH` and `--codex-dir PATH` to select non-default host homes. The installer performs the same source and staged-copy semantic validation before promotion, and backs up an existing destination before replacement.
+Use `--claude-dir PATH` and `--codex-dir PATH` to select non-default host homes. The installer performs the same source and staged-copy semantic validation before promotion, and backs up an existing destination before replacement. To also install the Hermes skill, pass `--hermes-dir PATH` (for example `--hermes-dir "$HOME/.hermes"`, or your `$HERMES_HOME` when set).
 
 ## Use on Claude Code
 
@@ -132,11 +140,28 @@ $ultra-loop <task>
 
 Codex loads the skill from `$CODEX_HOME/skills/ultra-loop/` (or `~/.codex/skills/ultra-loop/` when `CODEX_HOME` is unset). Codex does not use the Claude `/ultra-loop` command shim.
 
+## Use on Hermes
+
+After installing with `-HermesHome` / `--hermes-dir`, Hermes loads the skill from `$HERMES_HOME/skills/ultra-loop/` (or `~/.hermes/skills/ultra-loop/` when `HERMES_HOME` is unset). Invoke it explicitly by asking for Ultra Loop by name:
+
+```text
+use ultra-loop for <task>
+```
+
+Hermes runs agents through its delegation toolset: the current session stays the supervisor, and the interrogator, orchestrator, workers, and critics run as distinct delegated subagents. Because Hermes is provider-agnostic, choose a lead tier and a worker tier from your configured models before or during the run; see [Model selection](#model-selection).
+
 ## Model selection
 
 Ultra Loop uses the host-visible model inventory as the authority. When exact inventory is visible, it selects only exact exposed identifiers. It records requested and selected models, fallbacks, rationales, and uncertainty, and never claims that a hidden identifier or rolling alias is a confirmed underlying model.
 
 When Claude's inventory is opaque, Ultra Loop may use the rolling `opus` alias for lead roles and the rolling `sonnet` alias for worker and critic roles. It records those aliases, their fallback rationale, and `uncertainty: true`; it does not infer a dated model behind either alias. When a known inventory has no available capable model, Ultra Loop uses the host default with `uncertainty: true`. For Codex, that same fallback also applies when inventory is absent: it omits an explicit model override and uses the Codex host default. `host-default` is not a model identifier and is never passed as an override.
+
+On Hermes, Ultra Loop resolves two explicit model tiers from the configured inventory instead of assuming one fixed model, and presents them as options:
+
+- The **lead tier** (high-reasoning, higher-cost model) runs the lead interrogator, lead orchestrator, integration, and final verification.
+- The **worker tier** (economical, lower-cost capable model) runs workers and critics.
+
+You can pin either tier with an explicit per-run override, as long as the exact model is exposed, available, and capable of the role. When the Hermes inventory is absent or insufficient, Ultra Loop omits the override, uses the Hermes delegation default, and records `uncertainty: true`; Hermes has no rolling alias fallback.
 
 A truthful uncertain fallback is valid. A run is `BLOCKED` only when a required capability is genuinely insufficient—for example, the host cannot create an independent critic while retaining supervision—not merely because the precise model identity is unobservable.
 

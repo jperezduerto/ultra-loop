@@ -25,6 +25,7 @@ jobs:
         run: |
           python skills/ultra-loop/scripts/run_state.py --help
           python skills/ultra-loop/scripts/model_policy.py --help
+          python skills/ultra-loop/scripts/model_policy.py select --runtime hermes --candidates-json '[{"id":"lead","available":true,"quality_rank":90,"cost_rank":40,"capabilities":["reasoning","coding"]},{"id":"worker","available":true,"quality_rank":70,"cost_rank":10,"capabilities":["reasoning","coding"]}]'
 
   windows-installer:
     name: Native PowerShell installers / Windows

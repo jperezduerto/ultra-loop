@@ -781,6 +781,100 @@ exit $LASTEXITCODE
                 self.fail((error.stdout or "") + (error.stderr or ""))
             self.assert_installed(root)
 
+    def test_powershell_installs_hermes_skill_when_requested(self) -> None:
+        """Passing -HermesHome must install the Hermes skill with the hermes overlay."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(
+                [
+                    self.active_powershell, "-NoProfile", "-File", str(REPO / "install.ps1"),
+                    "-SourceRoot", str(REPO),
+                    "-ClaudeConfigDir", str(root / "claude"),
+                    "-CodexHome", str(root / "codex"),
+                    "-HermesHome", str(root / "hermes"),
+                ],
+                text=True, capture_output=True, check=True,
+            )
+            self.assert_installed(root)
+            self.assertTrue((root / "hermes" / "skills" / "ultra-loop" / "SKILL.md").is_file())
+            self.assertTrue((root / "hermes" / "skills" / "ultra-loop" / "references" / "hermes.md").is_file())
+
+    def test_powershell_hermes_install_prints_invocation(self) -> None:
+        """The Hermes path must disclose its explicit invocation form."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            completed = subprocess.run(
+                [
+                    self.active_powershell, "-NoProfile", "-File", str(REPO / "install.ps1"),
+                    "-SourceRoot", str(REPO),
+                    "-ClaudeConfigDir", str(root / "claude"),
+                    "-CodexHome", str(root / "codex"),
+                    "-HermesHome", str(root / "hermes"),
+                ],
+                text=True, capture_output=True, check=True,
+            )
+            self.assertIn("Installed Hermes skill:", completed.stdout)
+            self.assertIn("Invoke with Hermes:", completed.stdout)
+
+    def test_powershell_second_hermes_install_creates_backup(self) -> None:
+        """Replacing the Hermes skill in place loses an existing user file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = [
+                self.active_powershell, "-NoProfile", "-File", str(REPO / "install.ps1"),
+                "-SourceRoot", str(REPO),
+                "-ClaudeConfigDir", str(root / "claude"),
+                "-CodexHome", str(root / "codex"),
+                "-HermesHome", str(root / "hermes"),
+            ]
+            subprocess.run(args, text=True, capture_output=True, check=True)
+            sentinel = root / "hermes" / "skills" / "ultra-loop" / "sentinel.txt"
+            sentinel.write_text("preserve hermes", encoding="utf-8")
+            subprocess.run(args, text=True, capture_output=True, check=True)
+            backups = list((root / "hermes" / "skills").glob("ultra-loop.backup-*"))
+            self.assertEqual(1, len(backups))
+            self.assertEqual("preserve hermes", (backups[0] / "sentinel.txt").read_text(encoding="utf-8"))
+
+    def test_powershell_without_hermes_home_installs_no_hermes_skill(self) -> None:
+        """Omitting -HermesHome must not create a Hermes destination."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.run_powershell(root)
+            self.assert_installed(root)
+            self.assertFalse((root / "hermes").exists())
+
+    def test_bash_installs_hermes_skill_when_requested(self) -> None:
+        """Passing --hermes-dir must install the Hermes skill with the hermes overlay."""
+        if BASH is None:
+            self.skipTest("Bash is unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            completed = subprocess.run(
+                [
+                    BASH, str(REPO / "install.sh"), "--source-root", str(REPO),
+                    "--claude-dir", str(root / "claude"), "--codex-dir", str(root / "codex"),
+                    "--hermes-dir", str(root / "hermes"),
+                ],
+                text=True, capture_output=True, check=True,
+            )
+            self.assert_installed(root)
+            self.assertTrue((root / "hermes" / "skills" / "ultra-loop" / "SKILL.md").is_file())
+            self.assertTrue((root / "hermes" / "skills" / "ultra-loop" / "references" / "hermes.md").is_file())
+            self.assertIn("Installed Hermes skill:", completed.stdout)
+            self.assertIn("Invoke with Hermes:", completed.stdout)
+
+    def test_bash_without_hermes_dir_installs_no_hermes_skill(self) -> None:
+        """Omitting --hermes-dir must not create a Hermes destination."""
+        if BASH is None:
+            self.skipTest("Bash is unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            try:
+                self.run_bash(root)
+            except subprocess.CalledProcessError as error:
+                self.fail((error.stdout or "") + (error.stderr or ""))
+            self.assertFalse((root / "hermes").exists())
+
     def test_bash_dry_run_makes_no_changes(self) -> None:
         """A mistaken Unix preview mutation creates a temporary host directory."""
         with tempfile.TemporaryDirectory() as tmp:

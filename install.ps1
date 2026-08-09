@@ -3,6 +3,7 @@ param(
     [string]$SourceRoot,
     [string]$ClaudeConfigDir = (Join-Path $HOME ".claude"),
     [string]$CodexHome = $(if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME ".codex" }),
+    [string]$HermesHome = "",
     [switch]$DryRun
 )
 
@@ -337,13 +338,28 @@ $claudeCommandParent = Join-Path $claudeRoot "commands"
 $claudeSkillDestination = Join-Path $claudeSkillParent "ultra-loop"
 $codexSkillDestination = Join-Path $codexSkillParent "ultra-loop"
 $commandDestination = Join-Path $claudeCommandParent "ultra-loop.md"
+$hermesRoot = $null
+$hermesSkillParent = $null
+$hermesSkillDestination = $null
+$installHermes = -not [string]::IsNullOrWhiteSpace($HermesHome)
+if ($installHermes) {
+    $hermesRoot = Resolve-FileSystemTargetPath -Path $HermesHome
+    $hermesSkillParent = Join-Path $hermesRoot "skills"
+    $hermesSkillDestination = Join-Path $hermesSkillParent "ultra-loop"
+}
 $destinations = @($claudeSkillDestination, $codexSkillDestination, $commandDestination)
+if ($installHermes) {
+    $destinations += $hermesSkillDestination
+}
 Assert-DisjointPaths -Source $sourceRootPath -Destinations $destinations
 
 if ($DryRun) {
     Write-Host "Dry run: source package passed semantic validation."
     Write-Host "Dry run: would install $skillSource to $claudeSkillDestination and $codexSkillDestination"
     Write-Host "Dry run: would promote staged command to $commandDestination"
+    if ($installHermes) {
+        Write-Host "Dry run: would install $skillSource to $hermesSkillDestination"
+    }
     foreach ($destination in $destinations) {
         if (Test-Path -LiteralPath $destination) {
             Write-Host "Dry run: would back up $destination to $(Get-BackupPath -Destination $destination)"
@@ -351,6 +367,9 @@ if ($DryRun) {
     }
     Write-Host 'Invoke with Claude: /ultra-loop'
     Write-Host 'Invoke with Codex: $ultra-loop <task>'
+    if ($installHermes) {
+        Write-Host 'Invoke with Hermes: ask for ultra-loop by name (explicit invocation)'
+    }
     return
 }
 
@@ -364,7 +383,11 @@ $createdParents = [System.Collections.Generic.List[object]]::new()
 $parentRecords = @{}
 $succeeded = $false
 try {
-    foreach ($parent in @($claudeSkillParent, $codexSkillParent, $claudeCommandParent)) {
+    $parents = @($claudeSkillParent, $codexSkillParent, $claudeCommandParent)
+    if ($installHermes) {
+        $parents += $hermesSkillParent
+    }
+    foreach ($parent in $parents) {
         if (-not $parentRecords.ContainsKey($parent)) {
             New-TrackedDirectory -Path $parent -CreatedParents $createdParents
             $parentRecords[$parent] = [pscustomobject]@{
@@ -383,11 +406,23 @@ try {
     $stages.Add($commandStage)
     Copy-Item -LiteralPath $commandSource -Destination $commandStage.Path -Force
     $commandStage.Identity = Get-PathIdentity -Path $commandStage.Path
+    $hermesStage = $null
+    if ($installHermes) {
+        $hermesStage = New-StagedDirectory -DestinationParent $hermesSkillParent
+        $stages.Add($hermesStage)
+        Copy-SkillToStage -SkillSource $skillSource -Stage $hermesStage
+    }
 
     $claudeStage.Digest = Get-PackageDigest -SkillPath $claudeStage.Path -CommandPath $commandStage.Path
     $codexStage.Digest = Get-PackageDigest -SkillPath $codexStage.Path -CommandPath $commandStage.Path
     if ($claudeStage.Digest -ne $sourceDigest -or $codexStage.Digest -ne $sourceDigest) {
         throw "A staged package digest does not match the validated source package."
+    }
+    if ($installHermes) {
+        $hermesStage.Digest = Get-PackageDigest -SkillPath $hermesStage.Path -CommandPath $commandStage.Path
+        if ($hermesStage.Digest -ne $sourceDigest) {
+            throw "A staged package digest does not match the validated source package."
+        }
     }
 
     Assert-PackageDigest -SkillPath $claudeStage.Path -CommandPath $commandStage.Path -Expected $claudeStage.Digest -Purpose "Claude staged package before promotion"
@@ -398,11 +433,23 @@ try {
     Promote-StagedItem -Stage $codexStage -Destination $codexSkillDestination -ParentRecord $parentRecords[$codexSkillParent] -SourcePath $sourceRootPath -SourceIdentity $sourceIdentity -Promotions $promotions -Stages $stages
     Assert-PackageDigest -SkillPath $codexSkillDestination -CommandPath $commandStage.Path -Expected $codexStage.Digest -Purpose "installed Codex skill after promotion"
 
+    if ($installHermes) {
+        Assert-PackageDigest -SkillPath $hermesStage.Path -CommandPath $commandStage.Path -Expected $hermesStage.Digest -Purpose "Hermes staged package before promotion"
+        Promote-StagedItem -Stage $hermesStage -Destination $hermesSkillDestination -ParentRecord $parentRecords[$hermesSkillParent] -SourcePath $sourceRootPath -SourceIdentity $sourceIdentity -Promotions $promotions -Stages $stages
+        Assert-PackageDigest -SkillPath $hermesSkillDestination -CommandPath $commandStage.Path -Expected $hermesStage.Digest -Purpose "installed Hermes skill after promotion"
+    }
+
     Assert-PackageDigest -SkillPath $claudeSkillDestination -CommandPath $commandStage.Path -Expected $claudeStage.Digest -Purpose "Claude package before command promotion"
     Assert-PackageDigest -SkillPath $codexSkillDestination -CommandPath $commandStage.Path -Expected $codexStage.Digest -Purpose "Codex package before command promotion"
+    if ($installHermes) {
+        Assert-PackageDigest -SkillPath $hermesSkillDestination -CommandPath $commandStage.Path -Expected $hermesStage.Digest -Purpose "Hermes package before command promotion"
+    }
     Promote-StagedItem -Stage $commandStage -Destination $commandDestination -ParentRecord $parentRecords[$claudeCommandParent] -SourcePath $sourceRootPath -SourceIdentity $sourceIdentity -Promotions $promotions -Stages $stages
     Assert-PackageDigest -SkillPath $claudeSkillDestination -CommandPath $commandDestination -Expected $claudeStage.Digest -Purpose "final installed Claude package"
     Assert-PackageDigest -SkillPath $codexSkillDestination -CommandPath $commandDestination -Expected $codexStage.Digest -Purpose "final installed Codex package"
+    if ($installHermes) {
+        Assert-PackageDigest -SkillPath $hermesSkillDestination -CommandPath $commandDestination -Expected $hermesStage.Digest -Purpose "final installed Hermes package"
+    }
     $succeeded = $true
 }
 catch {
@@ -429,5 +476,11 @@ finally {
 Write-Host "Installed Claude skill: $claudeSkillDestination"
 Write-Host "Installed Claude command: $commandDestination"
 Write-Host "Installed Codex skill: $codexSkillDestination"
+if ($installHermes) {
+    Write-Host "Installed Hermes skill: $hermesSkillDestination"
+}
 Write-Host 'Invoke with Claude: /ultra-loop'
 Write-Host 'Invoke with Codex: $ultra-loop <task>'
+if ($installHermes) {
+    Write-Host 'Invoke with Hermes: ask for ultra-loop by name (explicit invocation)'
+}

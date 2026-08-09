@@ -21,6 +21,7 @@ REQUIRED_FILES = {
     "agents/openai.yaml",
     "references/claude.md",
     "references/codex.md",
+    "references/hermes.md",
     "references/model-routing.md",
     "references/protocol.md",
     "references/roles.md",
@@ -31,6 +32,7 @@ REQUIRED_FILES = {
 REQUIRED_SKILL_REFERENCES = {
     "references/claude.md",
     "references/codex.md",
+    "references/hermes.md",
     "references/model-routing.md",
     "references/protocol.md",
     "references/roles.md",
