@@ -20,6 +20,8 @@ Use the state CLI from the skill directory:
 ```text
 python scripts/run_state.py init --project-root <root> --task <task> --runtime <codex|claude> --models-json <json-object>
 python scripts/run_state.py transition --run-dir <run-dir> --to <state> --reason <reason> [--artifact <relative-path>]
+python scripts/run_state.py clarify --run-dir <run-dir> --packet <relative-path> --origin-stage <INTERROGATING|PLANNING> [--interrogator-context-id <id>] --fresh-context-recovery <strategy>
+python scripts/run_state.py answer-clarification --run-dir <run-dir> --answer-artifact <relative-path> --answer-provenance <source>
 python scripts/run_state.py validate --run-dir <run-dir>
 ```
 
@@ -39,9 +41,11 @@ A critic approval is bound to the reviewed artifact and evidence version. Any ch
 
 ## Clarification loop
 
-If the interrogator discovers a necessary user question before requirements are complete, persist its packet, keep the run in `INTERROGATING`, surface the question, and wait. After the answer, record provenance and continue the same interrogator before versioning requirements. There is no state transition because the interrogator still owns that stage.
+If the interrogator discovers a necessary user question before requirements are complete, write the packet first, then use `run_state.py clarify` with origin `INTERROGATING`. This atomically binds the packet identity, safe relative path, digest, origin stage, interrogator context identity when available, and a self-contained fresh-context recovery strategy in `status.json`. The lifecycle state remains `INTERROGATING`, but the durable pending record prevents forward transitions. Surface the question and wait.
 
-When a planning dependency is unresolved, the orchestrator writes `clarifications/<id>.md` using the Clarification Packet schema and returns it through the supervisor to the interrogator. The interrogator first investigates allowed read-only sources. If a user decision remains necessary, the interrogator returns the question packet to the supervisor. The supervisor persists the packet, records `PLANNING -> CLARIFYING`, surfaces the question to the user, and waits for the user's answer while the run remains `CLARIFYING`. After the answer, it records answer provenance, transitions `CLARIFYING -> INTERROGATING`, sends the recorded answer to the interrogator, the interrogator versions requirements.md, and the supervisor reactivates the orchestrator with that version. Repeat this relay until `Remaining unknowns` is empty. A surfaced question awaiting an answer is not `BLOCKED`; use terminal `BLOCKED` only when the user relay, required authority, or external dependency is concretely unavailable, and preserve diagnostic evidence.
+When a planning dependency is unresolved, the orchestrator writes `clarifications/<id>.md` using the Clarification Packet schema and returns it through the supervisor to the interrogator. The interrogator first investigates allowed read-only sources. If a user decision remains necessary, the interrogator returns the question packet to the supervisor. The supervisor persists the packet by invoking `run_state.py clarify` with origin `PLANNING`; the atomic operation records the recovery fields and `PLANNING -> CLARIFYING`. It then surfaces the question to the user and waits for the user's answer while the run remains `CLARIFYING`.
+
+After either kind of answer, write a run-relative answer artifact that labels its real or simulated source, then invoke `run_state.py answer-clarification` with explicit answer provenance. The operation verifies the unchanged packet digest, appends packet and answer identities and digests to clarification history, clears `pending_clarification`, and, for a planning-origin question, atomically records `CLARIFYING -> INTERROGATING`. The supervisor sends the recorded answer to the interrogator, the interrogator versions requirements.md, and the supervisor reactivates the orchestrator with that version. Repeat this relay until `Remaining unknowns` is empty. A surfaced question awaiting an answer is not `BLOCKED`; use terminal `BLOCKED` only when the user relay, required authority, or external dependency is concretely unavailable, and preserve diagnostic evidence.
 
 ## Criticism loop
 
@@ -58,9 +62,10 @@ For every task transition, update and validate `state`, `owner`, `attempts`, `ar
 On resume:
 
 1. Run `run_state.py validate`.
-2. Compare `manifest.json` with the detected runtime and recorded model policy.
-3. For every task, validate `ledger.json`; its `state`, `owner`, `attempts`, `artifact_versions`, `evidence_versions`, `critic_verdict_history`, `revision_history`, `dependencies`, and `authoritative_integration_status`; every immutable path and digest; and the exact artifact and evidence version covered by each approval.
-4. Identify the last transition whose artifact is complete and internally consistent.
-5. Resume from that transition only. If consistency or ownership cannot be established, emit `BLOCKED` with the validation evidence.
+2. If `pending_clarification` exists, verify its packet path, digest, origin stage, context identity, and recovery strategy before any other transition. Resume the named interrogator context when available. If the original interrogator context is unavailable, spawn a fresh interrogator with the recorded packet, requirements, answer artifact if present, and `fresh_context_recovery` strategy; never reconstruct the question from a summary.
+3. Compare `manifest.json` with the detected runtime and recorded model policy.
+4. For every task, validate `ledger.json`; its `state`, `owner`, `attempts`, `artifact_versions`, `evidence_versions`, `critic_verdict_history`, `revision_history`, `dependencies`, and `authoritative_integration_status`; every immutable path and digest; and the exact artifact and evidence version covered by each approval.
+5. Identify the last transition whose artifact is complete and internally consistent.
+6. Resume from that transition only. If consistency or ownership cannot be established, emit `BLOCKED` with the validation evidence.
 
 Never infer a verified state from a prose summary or restart over unexamined partial work.

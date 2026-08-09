@@ -320,6 +320,26 @@ SOFTWARE."""
                     ),
                 )
 
+    def test_pending_clarification_is_durable_and_recoverable(self) -> None:
+        protocol = _read("references/protocol.md")
+        schemas = _read("references/schemas.md")
+        helper = (SKILL / "scripts" / "run_state.py").read_text(encoding="utf-8")
+        for field in (
+            "pending_clarification",
+            "clarification_id",
+            "packet_sha256",
+            "origin_stage",
+            "interrogator_context_id",
+            "fresh_context_recovery",
+            "answer_provenance",
+        ):
+            with self.subTest(field=field):
+                self.assertIn(field, schemas)
+                self.assertIn(field, helper)
+        self.assertIn("run_state.py clarify", protocol)
+        self.assertIn("run_state.py answer-clarification", protocol)
+        self.assertIn("original interrogator context is unavailable", protocol)
+
     def test_every_revised_result_spawns_a_new_fresh_critic(self) -> None:
         required = (
             "For every new artifact or evidence version, spawn a new fresh critic context",

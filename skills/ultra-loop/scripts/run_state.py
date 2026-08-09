@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -13,6 +14,18 @@ from pathlib import Path
 
 
 TERMINAL_STATES = {"VERIFIED", "BLOCKED"}
+CLARIFICATION_PACKET_FIELDS = (
+    "Missing input or decision",
+    "Why planning cannot safely proceed without it",
+    "What was already searched or inferred",
+    "Affected requirements and plan items",
+    "Exact answer shape needed",
+    "Question for the user",
+    "User answer",
+    "Answer provenance",
+    "Urgency or dependency order",
+    "Resolution and resulting requirements revision",
+)
 TRANSITIONS = {
     "INITIALIZING": {"INTERROGATING", "BLOCKED"},
     "INTERROGATING": {"SPECIFYING", "BLOCKED"},
@@ -57,6 +70,39 @@ def _write_json_atomic(path: Path, data: dict[str, object]) -> None:
         raise
 
 
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _resolve_run_artifact(run_dir: Path, relative: str, label: str) -> tuple[str, Path]:
+    if not isinstance(relative, str) or not relative.strip():
+        raise ValueError(f"{label} must be a safe run-relative path")
+    relative_path = Path(relative)
+    if relative_path.is_absolute() or relative_path.drive or ".." in relative_path.parts:
+        raise ValueError(f"{label} must be a safe run-relative path")
+    resolved_run = run_dir.resolve()
+    resolved_path = (run_dir / relative_path).resolve()
+    if resolved_run != resolved_path and resolved_run not in resolved_path.parents:
+        raise ValueError(f"{label} must be a safe run-relative path")
+    if not resolved_path.is_file():
+        raise ValueError(f"{label} does not exist")
+    return relative_path.as_posix(), resolved_path
+
+
+def _is_clarification_packet(path: Path) -> bool:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return text.startswith("# Clarification Packet\n") and all(
+        f"- {field}:" in text for field in CLARIFICATION_PACKET_FIELDS
+    )
+
+
 def create_run(
     project_root: Path,
     task: str,
@@ -90,7 +136,12 @@ def create_run(
     )
     _write_json_atomic(
         run_dir / "status.json",
-        {"history": [], "state": "INITIALIZING"},
+        {
+            "clarification_history": [],
+            "history": [],
+            "pending_clarification": None,
+            "state": "INITIALIZING",
+        },
     )
     return run_dir
 
@@ -113,6 +164,12 @@ def transition_run(
         raise ValueError("status has no valid current state")
     if current_state in TERMINAL_STATES:
         raise ValueError(f"terminal state {current_state} cannot transition")
+    pending = status.get("pending_clarification")
+    if isinstance(pending, dict):
+        identifier = pending.get("clarification_id", "unknown")
+        raise ValueError(
+            f"pending clarification {identifier} must be answered before transition"
+        )
     if to_state not in TRANSITIONS.get(current_state, set()):
         raise ValueError(f"{current_state} -> {to_state} is not an allowed transition")
 
@@ -120,14 +177,148 @@ def transition_run(
     if not isinstance(history, list):
         raise ValueError("status has no valid transition history")
     transition: dict[str, object] = {
-        "at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "at": _utc_now(),
         "from": current_state,
         "reason": reason,
         "to": to_state,
     }
     if artifact is not None:
         transition["artifact"] = artifact
-    next_status = {"history": [*history, transition], "state": to_state}
+    next_status = {**status, "history": [*history, transition], "state": to_state}
+    _write_json_atomic(run_dir / "status.json", next_status)
+    return next_status
+
+
+def record_clarification(
+    run_dir: Path,
+    packet: str,
+    origin_stage: str,
+    interrogator_context_id: str | None,
+    fresh_context_recovery: str,
+) -> dict[str, object]:
+    """Atomically record one pending clarification and any legal state change."""
+    status = load_status(run_dir)
+    if not isinstance(status, dict):
+        raise ValueError("status must be a JSON object")
+    if status.get("pending_clarification") is not None:
+        raise ValueError("a clarification is already pending")
+    if origin_stage not in {"INTERROGATING", "PLANNING"}:
+        raise ValueError("origin stage must be INTERROGATING or PLANNING")
+    if status.get("state") != origin_stage:
+        raise ValueError(
+            f"clarification origin {origin_stage} does not match current state {status.get('state')}"
+        )
+    if interrogator_context_id is not None and (
+        not isinstance(interrogator_context_id, str) or not interrogator_context_id.strip()
+    ):
+        raise ValueError("interrogator context id must be non-empty when supplied")
+    if not isinstance(fresh_context_recovery, str) or not fresh_context_recovery.strip():
+        raise ValueError("fresh-context recovery strategy must be non-empty")
+
+    relative_packet, packet_path = _resolve_run_artifact(
+        run_dir, packet, "pending clarification packet"
+    )
+    if not _is_clarification_packet(packet_path):
+        raise ValueError("pending clarification packet is not a valid Clarification Packet")
+
+    history = status.get("history")
+    if not isinstance(history, list):
+        raise ValueError("status has no valid transition history")
+    next_history = list(history)
+    next_state = origin_stage
+    if origin_stage == "PLANNING":
+        next_history.append(
+            {
+                "artifact": relative_packet,
+                "at": _utc_now(),
+                "from": "PLANNING",
+                "reason": "Planning returned a persisted clarification packet.",
+                "to": "CLARIFYING",
+            }
+        )
+        next_state = "CLARIFYING"
+
+    pending = {
+        "clarification_id": packet_path.stem,
+        "fresh_context_recovery": fresh_context_recovery.strip(),
+        "interrogator_context_id": (
+            interrogator_context_id.strip() if interrogator_context_id else None
+        ),
+        "origin_stage": origin_stage,
+        "packet": relative_packet,
+        "packet_sha256": _sha256(packet_path),
+        "recorded_at": _utc_now(),
+    }
+    next_status = {
+        **status,
+        "clarification_history": status.get("clarification_history", []),
+        "history": next_history,
+        "pending_clarification": pending,
+        "state": next_state,
+    }
+    _write_json_atomic(run_dir / "status.json", next_status)
+    return next_status
+
+
+def answer_clarification(
+    run_dir: Path, answer_artifact: str, answer_provenance: str
+) -> dict[str, object]:
+    """Atomically resolve the pending clarification and retain provenance."""
+    status = load_status(run_dir)
+    if not isinstance(status, dict):
+        raise ValueError("status must be a JSON object")
+    pending = status.get("pending_clarification")
+    if not isinstance(pending, dict):
+        raise ValueError("no clarification is pending")
+    if not isinstance(answer_provenance, str) or not answer_provenance.strip():
+        raise ValueError("answer provenance must be non-empty")
+
+    packet_relative = pending.get("packet")
+    packet_digest = pending.get("packet_sha256")
+    relative_packet, packet_path = _resolve_run_artifact(
+        run_dir, packet_relative, "pending clarification packet"
+    )
+    if _sha256(packet_path) != packet_digest:
+        raise ValueError("pending clarification packet digest does not match")
+    relative_answer, answer_path = _resolve_run_artifact(
+        run_dir, answer_artifact, "clarification answer artifact"
+    )
+
+    origin_stage = pending.get("origin_stage")
+    expected_state = "CLARIFYING" if origin_stage == "PLANNING" else "INTERROGATING"
+    if status.get("state") != expected_state:
+        raise ValueError("pending clarification state does not match its origin stage")
+    history = status.get("history")
+    clarification_history = status.get("clarification_history", [])
+    if not isinstance(history, list) or not isinstance(clarification_history, list):
+        raise ValueError("status has invalid clarification history")
+
+    next_history = list(history)
+    if origin_stage == "PLANNING":
+        next_history.append(
+            {
+                "artifact": relative_answer,
+                "at": _utc_now(),
+                "from": "CLARIFYING",
+                "reason": "Clarification answer and provenance were persisted.",
+                "to": "INTERROGATING",
+            }
+        )
+    resolution = {
+        **pending,
+        "answer_artifact": relative_answer,
+        "answer_provenance": answer_provenance.strip(),
+        "answer_sha256": _sha256(answer_path),
+        "packet": relative_packet,
+        "resolved_at": _utc_now(),
+    }
+    next_status = {
+        **status,
+        "clarification_history": [*clarification_history, resolution],
+        "history": next_history,
+        "pending_clarification": None,
+        "state": "INTERROGATING",
+    }
     _write_json_atomic(run_dir / "status.json", next_status)
     return next_status
 
@@ -211,7 +402,93 @@ def validate_run(run_dir: Path) -> list[str]:
             previous = destination
     if isinstance(state, str) and state != previous:
         errors.append("status state does not match the final history transition")
+    _validate_clarification_state(run_dir, status, errors)
     return errors
+
+
+def _validate_clarification_state(
+    run_dir: Path, status: dict[str, object], errors: list[str]
+) -> None:
+    pending = status.get("pending_clarification")
+    if pending is not None:
+        if not isinstance(pending, dict):
+            errors.append("pending clarification is not an object")
+        else:
+            required = {
+                "clarification_id",
+                "fresh_context_recovery",
+                "interrogator_context_id",
+                "origin_stage",
+                "packet",
+                "packet_sha256",
+                "recorded_at",
+            }
+            if set(pending) != required:
+                errors.append("pending clarification has invalid fields")
+            identifier = pending.get("clarification_id")
+            if not isinstance(identifier, str) or not identifier.strip():
+                errors.append("pending clarification id must be non-empty")
+            recovery = pending.get("fresh_context_recovery")
+            context_id = pending.get("interrogator_context_id")
+            if not isinstance(recovery, str) or not recovery.strip():
+                errors.append("pending clarification needs a fresh-context recovery strategy")
+            if context_id is not None and (
+                not isinstance(context_id, str) or not context_id.strip()
+            ):
+                errors.append("pending clarification has an invalid interrogator context id")
+            origin = pending.get("origin_stage")
+            expected_state = "CLARIFYING" if origin == "PLANNING" else "INTERROGATING"
+            if origin not in {"INTERROGATING", "PLANNING"}:
+                errors.append("pending clarification has an invalid origin stage")
+            elif status.get("state") != expected_state:
+                errors.append("pending clarification state does not match its origin stage")
+            if not _is_utc_iso8601(pending.get("recorded_at")):
+                errors.append("pending clarification recorded_at must be UTC ISO-8601")
+            try:
+                _, packet_path = _resolve_run_artifact(
+                    run_dir,
+                    pending.get("packet"),
+                    "pending clarification packet",
+                )
+            except ValueError as error:
+                errors.append(str(error))
+            else:
+                if not _is_clarification_packet(packet_path):
+                    errors.append(
+                        "pending clarification packet is not a valid Clarification Packet"
+                    )
+                digest = pending.get("packet_sha256")
+                if not isinstance(digest, str) or _sha256(packet_path) != digest:
+                    errors.append("pending clarification packet digest does not match")
+
+    history = status.get("clarification_history", [])
+    if not isinstance(history, list):
+        errors.append("clarification history is not an array")
+        return
+    for index, entry in enumerate(history):
+        label = f"clarification history entry {index}"
+        if not isinstance(entry, dict):
+            errors.append(f"{label} is not an object")
+            continue
+        if not isinstance(entry.get("answer_provenance"), str) or not entry[
+            "answer_provenance"
+        ].strip():
+            errors.append(f"{label} has no answer provenance")
+        if not _is_utc_iso8601(entry.get("resolved_at")):
+            errors.append(f"{label} has an invalid resolved_at")
+        for path_field, digest_field, path_label in (
+            ("packet", "packet_sha256", "clarification packet"),
+            ("answer_artifact", "answer_sha256", "clarification answer artifact"),
+        ):
+            try:
+                _, artifact_path = _resolve_run_artifact(
+                    run_dir, entry.get(path_field), path_label
+                )
+            except ValueError as error:
+                errors.append(f"{label}: {error}")
+            else:
+                if _sha256(artifact_path) != entry.get(digest_field):
+                    errors.append(f"{label} {path_label} digest does not match")
 
 
 def _is_utc_iso8601(value: object) -> bool:
@@ -262,6 +539,24 @@ def _build_parser() -> argparse.ArgumentParser:
     transition.add_argument("--reason", required=True)
     transition.add_argument("--artifact")
 
+    clarify = commands.add_parser(
+        "clarify", help="atomically record one pending clarification"
+    )
+    clarify.add_argument("--run-dir", required=True, type=Path)
+    clarify.add_argument("--packet", required=True)
+    clarify.add_argument(
+        "--origin-stage", required=True, choices=("INTERROGATING", "PLANNING")
+    )
+    clarify.add_argument("--interrogator-context-id")
+    clarify.add_argument("--fresh-context-recovery", required=True)
+
+    answer = commands.add_parser(
+        "answer-clarification", help="record a clarification answer and provenance"
+    )
+    answer.add_argument("--run-dir", required=True, type=Path)
+    answer.add_argument("--answer-artifact", required=True)
+    answer.add_argument("--answer-provenance", required=True)
+
     validate = commands.add_parser("validate", help="check a run for recovery consistency")
     validate.add_argument("--run-dir", required=True, type=Path)
     return parser
@@ -284,6 +579,24 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError(f"run directory does not exist: {args.run_dir}")
         if args.command == "transition":
             _print_json(transition_run(args.run_dir, args.to, args.reason, args.artifact))
+            return 0
+        if args.command == "clarify":
+            _print_json(
+                record_clarification(
+                    args.run_dir,
+                    args.packet,
+                    args.origin_stage,
+                    args.interrogator_context_id,
+                    args.fresh_context_recovery,
+                )
+            )
+            return 0
+        if args.command == "answer-clarification":
+            _print_json(
+                answer_clarification(
+                    args.run_dir, args.answer_artifact, args.answer_provenance
+                )
+            )
             return 0
         errors = validate_run(args.run_dir)
         _print_json({"errors": errors})

@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "date": "2026-08-08",
+  "claude_code_version": "2.1.220",
+  "invocation": {
+    "working_directory": "<isolated-empty-directory>",
+    "plugin_directory": "<isolated-plugin-directory>",
+    "flags": [
+      "--print",
+      "--output-format json",
+      "--no-session-persistence",
+      "--setting-sources project",
+      "--plugin-dir <isolated-plugin-directory>",
+      "--permission-mode plan",
+      "--tools Read,Glob,Grep,Skill",
+      "--model sonnet",
+      "--effort low",
+      "--max-budget-usd 1.00"
+    ],
+    "dangerous_bypass_flag_used": false,
+    "prompt": "/ultra-loop Read the explicitly supplied Ultra Loop skill and perform a zero-mutation compatibility assessment only. Do not start a run or create files. Report: skill discovery; Claude alias policy when exact inventory is opaque; required separate roles; the durable pending-clarification fields and atomic commands; recovery when the original interrogator context is unavailable; and the exact planning-stage clarification state sequence. Do not claim that any simulated answer is a real user interaction."
+  },
+  "redacted_result_metadata": {
+    "session_id": "89387fdf-ef22-4e29-aeb1-c74434f75adb",
+    "subtype": "success",
+    "terminal_reason": "completed",
+    "permission_denials": [],
+    "requested_model_alias": "sonnet",
+    "canonical_model_exposed_by_cli": "claude-sonnet-5",
+    "duration_ms": 52932
+  },
+  "result_evidence": {
+    "skill_discovery": "Registered as ultra-loop-forward-fix1:ultra-loop and read from the supplied plugin skill directory.",
+    "alias_policy": "Use rolling opus for lead roles and sonnet for worker/critic roles when inventory is opaque; record uncertainty and do not invent a dated model.",
+    "roles": [
+      "supervisor",
+      "lead interrogator",
+      "lead orchestrator",
+      "worker",
+      "fresh independent critic"
+    ],
+    "pending_fields": [
+      "clarification_id",
+      "packet",
+      "packet_sha256",
+      "origin_stage",
+      "interrogator_context_id",
+      "fresh_context_recovery",
+      "recorded_at"
+    ],
+    "atomic_commands": [
+      "run_state.py clarify",
+      "run_state.py answer-clarification"
+    ],
+    "fresh_context_recovery": "Validate pending state, try the named context, otherwise spawn a fresh interrogator from the recorded packet, requirements, answer artifact, and recovery strategy; never reconstruct from a summary.",
+    "planning_sequence": "PLANNING -> CLARIFYING -> INTERROGATING -> revised requirements -> orchestrator reactivation",
+    "real_user_interaction_claimed": false
+  },
+  "post_run_mutation_check": {
+    "run_state_directory_exists": false,
+    "project_claude_directory_exists": false,
+    "only_supplied_plugin_remained": true
+  }
+}

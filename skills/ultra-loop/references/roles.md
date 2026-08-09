@@ -15,7 +15,7 @@ Supervisor dispatches include:
 - Required output schema and evidence
 - Safety, authorization, permission, and concurrency limits
 
-Spawned agents do not ask the user directly. For an interrogator-stage question, the supervisor persists and surfaces the packet while the run remains `INTERROGATING`, waits for the answer, records provenance, and continues the interrogator. For an orchestrator-stage question, it persists the packet, records `PLANNING -> CLARIFYING`, surfaces and waits, then records the answer and `CLARIFYING -> INTERROGATING` before continuing the interrogator. Reactivate the orchestrator only after requirements are versioned. A relayable unanswered question is an in-progress clarification, not terminal `BLOCKED`.
+Spawned agents do not ask the user directly. For either origin, the supervisor writes the packet first and invokes `run_state.py clarify` with the interrogator context identity and a self-contained fresh-context recovery strategy. An interrogator-stage question remains `INTERROGATING`; an orchestrator-stage question records `PLANNING -> CLARIFYING`. After surfacing and receiving an answer, the supervisor writes a run-relative answer artifact, invokes `run_state.py answer-clarification` with explicit provenance, and continues the recorded interrogator or a fresh replacement from the durable recovery bundle. Reactivate the orchestrator only after requirements are versioned. A relayable unanswered question is an in-progress clarification, not terminal `BLOCKED`.
 
 ## Lead Interrogator
 

@@ -1,4 +1,5 @@
 import importlib.util
+import hashlib
 import json
 import subprocess
 import sys
@@ -17,6 +18,28 @@ create_run = MODULE.create_run
 load_status = MODULE.load_status
 transition_run = MODULE.transition_run
 validate_run = MODULE.validate_run
+
+
+def write_clarification_packet(path: Path) -> None:
+    path.write_text(
+        """# Clarification Packet
+- Missing input or decision: Destination schema.
+- Why planning cannot safely proceed without it: Field mappings are unknown.
+- What was already searched or inferred: Repository schemas and fixtures.
+- Affected requirements and plan items: Import mapping and acceptance tests.
+- Exact answer shape needed: A versioned schema path.
+- Question for the user: Which schema version should be used?
+- User answer: Pending.
+- Answer provenance: Pending.
+- Urgency or dependency order: Blocking before execution.
+- Resolution and resulting requirements revision: Pending.
+""",
+        encoding="utf-8",
+    )
+
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 class RunStateTests(unittest.TestCase):
@@ -83,6 +106,114 @@ class RunStateTransitionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "status must be a JSON object"):
             transition_run(run, "INTERROGATING", "recover corrupt status")
 
+    def test_initial_clarification_is_durable_and_blocks_forward_transition(self) -> None:
+        run = self.make_run()
+        transition_run(run, "INTERROGATING", "start requirements discovery")
+        packet = run / "clarifications" / "q001.md"
+        write_clarification_packet(packet)
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "clarify",
+                "--run-dir",
+                str(run),
+                "--packet",
+                "clarifications/q001.md",
+                "--origin-stage",
+                "INTERROGATING",
+                "--interrogator-context-id",
+                "interrogator-context-001",
+                "--fresh-context-recovery",
+                "Spawn a fresh interrogator with the packet and requirements paths.",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        status = json.loads(result.stdout)
+        self.assertEqual(status["state"], "INTERROGATING")
+        self.assertEqual(
+            status["pending_clarification"],
+            {
+                "clarification_id": "q001",
+                "fresh_context_recovery": "Spawn a fresh interrogator with the packet and requirements paths.",
+                "interrogator_context_id": "interrogator-context-001",
+                "origin_stage": "INTERROGATING",
+                "packet": "clarifications/q001.md",
+                "packet_sha256": sha256(packet),
+                "recorded_at": status["pending_clarification"]["recorded_at"],
+            },
+        )
+        self.assertEqual(validate_run(run), [])
+        with self.assertRaisesRegex(ValueError, "pending clarification q001"):
+            transition_run(run, "SPECIFYING", "must not bypass pending answer")
+
+    def test_planning_clarification_round_trip_records_answer_provenance(self) -> None:
+        run = self.make_run()
+        for state in ("INTERROGATING", "SPECIFYING", "PLANNING"):
+            transition_run(run, state, f"enter {state}")
+        packet = run / "clarifications" / "q-plan-001.md"
+        write_clarification_packet(packet)
+
+        clarify = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "clarify",
+                "--run-dir",
+                str(run),
+                "--packet",
+                "clarifications/q-plan-001.md",
+                "--origin-stage",
+                "PLANNING",
+                "--interrogator-context-id",
+                "interrogator-context-002",
+                "--fresh-context-recovery",
+                "Spawn a fresh interrogator from requirements v1 and the pending packet.",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(clarify.returncode, 0, clarify.stderr)
+        self.assertEqual(json.loads(clarify.stdout)["state"], "CLARIFYING")
+
+        answer = run / "clarifications" / "q-plan-001-answer.md"
+        answer.write_text(
+            "# Clarification Answer\n\nUse destination schema v2.\n",
+            encoding="utf-8",
+        )
+        resolved = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "answer-clarification",
+                "--run-dir",
+                str(run),
+                "--answer-artifact",
+                "clarifications/q-plan-001-answer.md",
+                "--answer-provenance",
+                "Task 7 simulated user answer fixture",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(resolved.returncode, 0, resolved.stderr)
+        status = json.loads(resolved.stdout)
+        self.assertEqual(status["state"], "INTERROGATING")
+        self.assertIsNone(status["pending_clarification"])
+        self.assertEqual(len(status["clarification_history"]), 1)
+        record = status["clarification_history"][0]
+        self.assertEqual(record["clarification_id"], "q-plan-001")
+        self.assertEqual(record["answer_artifact"], "clarifications/q-plan-001-answer.md")
+        self.assertEqual(record["answer_provenance"], "Task 7 simulated user answer fixture")
+        self.assertEqual(record["answer_sha256"], sha256(answer))
+        self.assertEqual(validate_run(run), [])
+
 
 class RunStateValidationTests(unittest.TestCase):
     def make_run(self, root: Path) -> Path:
@@ -146,6 +277,58 @@ class RunStateValidationTests(unittest.TestCase):
             run = self.make_run(Path(tmp))
             (run / "plan.md").unlink()
             self.assertEqual(validate_run(run), ["missing required artifact: plan.md"])
+
+    def test_validate_run_rejects_unsafe_or_malformed_pending_packet(self) -> None:
+        cases = (
+            (
+                "../outside.md",
+                "pending clarification packet must be a safe run-relative path",
+            ),
+            (
+                "clarifications/q001.md",
+                "pending clarification packet is not a valid Clarification Packet",
+            ),
+        )
+        for packet_path, expected in cases:
+            with self.subTest(packet_path=packet_path), tempfile.TemporaryDirectory() as tmp:
+                run = self.make_run(Path(tmp))
+                transition_run(run, "INTERROGATING", "start interrogation")
+                malformed = run / "clarifications" / "q001.md"
+                malformed.write_text("# Not a packet\n", encoding="utf-8")
+                status = load_status(run)
+                status["pending_clarification"] = {
+                    "clarification_id": "q001",
+                    "fresh_context_recovery": "Spawn a replacement interrogator.",
+                    "interrogator_context_id": None,
+                    "origin_stage": "INTERROGATING",
+                    "packet": packet_path,
+                    "packet_sha256": sha256(malformed),
+                    "recorded_at": "2026-08-08T12:00:00Z",
+                }
+                (run / "status.json").write_text(json.dumps(status), encoding="utf-8")
+                self.assertIn(expected, validate_run(run))
+
+    def test_validate_run_rejects_pending_packet_digest_change(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self.make_run(Path(tmp))
+            transition_run(run, "INTERROGATING", "start interrogation")
+            packet = run / "clarifications" / "q001.md"
+            write_clarification_packet(packet)
+            status = load_status(run)
+            status["pending_clarification"] = {
+                "clarification_id": "q001",
+                "fresh_context_recovery": "Spawn a replacement interrogator.",
+                "interrogator_context_id": None,
+                "origin_stage": "INTERROGATING",
+                "packet": "clarifications/q001.md",
+                "packet_sha256": "0" * 64,
+                "recorded_at": "2026-08-08T12:00:00Z",
+            }
+            (run / "status.json").write_text(json.dumps(status), encoding="utf-8")
+            self.assertIn(
+                "pending clarification packet digest does not match",
+                validate_run(run),
+            )
 
     def test_cli_returns_json_and_documented_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

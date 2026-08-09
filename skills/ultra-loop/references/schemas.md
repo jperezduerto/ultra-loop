@@ -6,6 +6,7 @@ Use these positive templates verbatim as the output shape. Add detail beneath fi
 
 - Requirements Specification
 - Clarification Packet
+- Durable clarification state
 - Implementation Plan
 - Worker Result
 - Critic Verdict
@@ -49,6 +50,41 @@ Use these positive templates verbatim as the output shape. Add detail beneath fi
 - Urgency or dependency order:
 - Resolution and resulting requirements revision:
 ```
+
+## Durable clarification state
+
+`status.json` records at most one authoritative pending question. The packet and answer paths are safe run-relative paths, and their SHA-256 digests bind the ledger to immutable contents.
+
+```json
+{
+  "pending_clarification": {
+    "clarification_id": "q001",
+    "packet": "clarifications/q001.md",
+    "packet_sha256": "<sha256>",
+    "origin_stage": "INTERROGATING | PLANNING",
+    "interrogator_context_id": "<context-id-or-null>",
+    "fresh_context_recovery": "<self-contained replacement-interrogator strategy>",
+    "recorded_at": "<UTC ISO-8601>"
+  },
+  "clarification_history": [
+    {
+      "clarification_id": "q001",
+      "packet": "clarifications/q001.md",
+      "packet_sha256": "<sha256>",
+      "origin_stage": "PLANNING",
+      "interrogator_context_id": "<context-id-or-null>",
+      "fresh_context_recovery": "<self-contained replacement-interrogator strategy>",
+      "recorded_at": "<UTC ISO-8601>",
+      "answer_artifact": "clarifications/q001-answer.md",
+      "answer_sha256": "<sha256>",
+      "answer_provenance": "<source and whether simulated>",
+      "resolved_at": "<UTC ISO-8601>"
+    }
+  ]
+}
+```
+
+While unanswered, `pending_clarification` prevents forward lifecycle transitions. `answer-clarification` atomically appends the bound packet, answer, and provenance to `clarification_history`, clears `pending_clarification`, and returns a planning-origin question from `CLARIFYING` to `INTERROGATING`. An interrogation-origin question remains in `INTERROGATING` throughout.
 
 ## Implementation Plan
 
