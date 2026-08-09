@@ -385,7 +385,9 @@ SOFTWARE."""
         skill = SKILL_MD.read_text(encoding="utf-8")
         roles = _read("references/roles.md")
         protocol = _read("references/protocol.md")
-        self.assertIn("Keep run artifacts private under `.ultra-loop/`", skill)
+        self.assertIn("`.ultra-loop` state is excluded from Git by default", skill)
+        self.assertIn("not encrypted or access-controlled", skill)
+        self.assertIn("never store secrets", skill)
         self.assertIn("`.ultra-loop/runs/<run-id>/`", protocol)
         for excluded in (
             "credentials",
