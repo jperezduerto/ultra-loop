@@ -119,6 +119,35 @@ class SkillContractTests(unittest.TestCase):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, readme)
 
+    def test_readme_documents_safe_install_from_agent_conversation(self) -> None:
+        """Agent-driven installation must retain validation and permission boundaries."""
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        section = re.search(
+            r"## Install directly from an agent conversation\n(?P<body>.*?)"
+            r"\n## Install on Windows",
+            readme,
+            flags=re.DOTALL,
+        )
+        self.assertIsNotNone(section)
+        body = section.group("body")
+        for fragment in (
+            "Codex or Claude Code",
+            "https://github.com/jperezduerto/ultra-loop",
+            "temporary directory",
+            "Python 3.11",
+            "dry run",
+            "both Codex and Claude Code",
+            "Do not pipe",
+            "Do not bypass",
+            "Verify",
+            "backups",
+            "/ultra-loop <task>",
+            "$ultra-loop <task>",
+            "Stop and explain",
+        ):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, body)
+
     def test_public_license_and_upstream_notice_preserve_required_attribution(self) -> None:
         """A missing MIT term or upstream attribution creates a public-package legal defect."""
         license_text = (ROOT / "LICENSE").read_text(encoding="utf-8")

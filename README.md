@@ -52,6 +52,34 @@ flowchart TB
 
 The terminal verdict is exactly `VERIFIED` when every required gate has direct evidence, or `BLOCKED` when a required gate cannot be completed. Neither a partial test run nor an unavailable check is an approval.
 
+## Install directly from an agent conversation
+
+Paste the following request into either Codex or Claude Code. It installs Ultra Loop globally for both Codex and Claude Code using the repository's validated installer:
+
+```text
+Install Ultra Loop globally for both Codex and Claude Code from
+https://github.com/jperezduerto/ultra-loop.
+
+Confirm Git and Python 3.11 or newer are available. Clone the repository into
+a new temporary directory, read its README, and inspect the platform-appropriate
+installer before running it. Do not pipe a remote script into a shell.
+
+Run the documented dry run first. If and only if validation succeeds, run the
+installer with its default global destinations. Do not bypass validation,
+permission boundaries, or make unrelated configuration changes.
+
+Verify the installed Claude command and skill and the installed Codex skill.
+Report their exact locations, any backups created, and these invocation forms:
+/ultra-loop <task> for Claude Code and $ultra-loop <task> for Codex.
+
+Stop and explain any dependency, validation, permission, or platform failure.
+After successful verification, remove only the temporary checkout created for
+this installation. If either host does not discover the new skill immediately,
+tell me to restart it or open a new session.
+```
+
+The request authorizes only the documented installation and its temporary checkout cleanup. Review the agent's dry-run output before it proceeds if you want to inspect the destination paths yourself.
+
 ## Install on Windows
 
 The installer requires Python 3.11 or newer available as `python`, `python3`, or the Windows `py -3` launcher. Clone this repository, then use PowerShell from its root. The dry run semantically validates the source package and prints the destinations without copying anything:
