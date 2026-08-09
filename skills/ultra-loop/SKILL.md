@@ -12,7 +12,7 @@ Run a durable multi-agent protocol. Preserve distinct authorities, require direc
 - Activate only through explicit `$ultra-loop` or `/ultra-loop` invocation.
 - Obey the host's authorization, permission, sandbox, and approval policy.
 - Confirm that the host supports multiple agents and a critic context independent from its worker. If either capability is absent, hard stop and emit `BLOCKED` with a setup diagnostic; never simulate the roles in one context.
-- Keep run artifacts private under `.ultra-loop/` unless the user explicitly approves publishing derived material. "Private" here means excluded from Git by default; files are not encrypted or access-controlled, can be read by local administrators/backups/indexers, and must never contain credentials or unrelated personal data.
+- `.ultra-loop` state is excluded from Git by default, not encrypted or access-controlled; never store secrets.
 
 ## Required workflow
 

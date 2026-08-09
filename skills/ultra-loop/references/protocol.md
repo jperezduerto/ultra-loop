@@ -2,7 +2,9 @@
 
 ## State machine
 
-Persist each run under `.ultra-loop/runs/<run-id>/`; `runs/` is excluded from Git by default but is not encrypted or an access-control boundary. Persist each transition atomically with `scripts/run_state.py`. The helper uses a cross-platform interprocess lock, monotonically increasing ledger revisions, strict monotonic UTC timestamps, atomic replacement, and POSIX parent-directory sync. Windows atomic replacement is durable to the file flush boundary but Python 3.11 exposes no portable directory-handle flush. Write and inspect the transition artifact before changing state.
+Persist each run under `.ultra-loop/runs/<run-id>/`; `runs/` is excluded from Git by default but is not encrypted or an access-control boundary. Persist each transition atomically with `scripts/run_state.py`. The helper uses a cross-platform interprocess lock, monotonically increasing ledger revisions, strict monotonic UTC timestamps, atomic replacement, and POSIX parent-directory sync. Windows atomic replacement is durable to the file flush boundary but Python 3.11 exposes no portable directory-handle flush. Write and inspect the transition artifact before changing state. Use immutable version artifacts, not the mutable `result.md` or `critic.md` pointers, as lifecycle transition evidence.
+
+Durable schema version `1` is the only supported on-disk format. An unversioned or differently versioned manifest, status, or task ledger is rejected with `unsupported durable schema version <version>; migration required`; the helper does not guess or perform an implicit migration.
 
 ```text
 INITIALIZING -> INTERROGATING -> SPECIFYING -> PLANNING
@@ -27,6 +29,7 @@ python scripts/run_state.py task-result --run-dir <run-dir> --task-id <id> --res
 python scripts/run_state.py critic-verdict --run-dir <run-dir> --task-id <id> --critic-record-id <id> --critic-path <path> --critic-context-id <id> --artifact-version <id> --evidence-version <id> --verdict <APPROVE|REVISE|BLOCKED>
 python scripts/run_state.py task-integrate --run-dir <run-dir> --task-id <id>
 python scripts/run_state.py validate --run-dir <run-dir>
+python scripts/run_state.py repair --run-dir <run-dir>
 ```
 
 ## Lifecycle gates
@@ -59,15 +62,15 @@ Give the critic authoritative paths and versions, not only the worker's summary.
 
 ## Per-task ledger updates
 
-Treat `tasks/<task-id>/ledger.json` as the authoritative task record. Create it with `task-create`. Write immutable result and evidence artifacts first, bind their safe paths, exact SHA-256 and canonical evidence tree manifest with `task-result`, then refresh the atomic pointer files. Write each immutable critic record first, bind its own digest plus the exact artifact/evidence digests with `critic-verdict`, then refresh the critic pointer. Never reuse a version, record identifier, or critic context and never replace a prior history entry.
+Treat `tasks/<task-id>/ledger.json` as the authoritative task record. Create it with `task-create`. Write immutable result and evidence artifacts first, bind their safe paths, exact SHA-256 and canonical evidence tree manifest with `task-result`, then refresh the atomic pointer files. Write each immutable critic record first, bind its own digest plus the exact artifact/evidence digests with `critic-verdict`, then refresh the critic pointer. A crash or pointer-write failure after the ledger commit is recoverable: an exact retry is idempotent and rolls the derived pointer forward, or `repair` deterministically rebuilds all derived pointers after validating the authoritative ledgers. A conflicting retry remains invalid. Never reuse a version, record identifier, or critic context and never replace a prior history entry.
 
-For every task transition, update and validate `state`, `owner`, `attempts`, `artifact_versions`, `evidence_versions`, `critic_verdict_history`, `revision_history`, `dependencies`, and `authoritative_integration_status`. Each verdict-history record identifies the critic context and the exact artifact and evidence version covered by each approval. Integration may reference only the approval record named by `authoritative_integration_status`.
+For every task transition, update and validate `state`, assignment-bound `owner`, sequential `attempts`, `artifact_versions`, `evidence_versions`, `critic_verdict_history`, coherent `revision_history`, dependencies, non-overlapping safe ownership paths, and `authoritative_integration_status`. Ledger `revision` equals the number of committed result, critic, and integration events; task `state` is derived from those events and must be one of `ASSIGNED`, `RESULT_READY`, `APPROVED`, `REVISE`, `BLOCKED`, or `INTEGRATED`. Each verdict-history record identifies the fresh critic context and exact artifact and evidence version covered by the verdict. Integration may reference only the current `APPROVE` record named by `authoritative_integration_status`.
 
 ## Recovery
 
 On resume:
 
-1. Run `run_state.py validate`.
+1. Run `run_state.py validate`. If the only inconsistencies are missing or stale derived task pointers after an interrupted result or critic publication, run `run_state.py repair`, then validate again. `repair` never changes an authoritative ledger and refuses internally inconsistent or unsupported-version state.
 2. If `pending_clarification` exists, verify its packet path, digest, origin stage, context identity, and recovery strategy before any other transition. Resume the named interrogator context when available. If the original interrogator context is unavailable, spawn a fresh interrogator with the recorded packet, requirements, answer artifact if present, and `fresh_context_recovery` strategy; never reconstruct the question from a summary.
 3. Compare `manifest.json` with the detected runtime and recorded model policy.
 4. For every task, validate `ledger.json`; its `state`, `owner`, `attempts`, `artifact_versions`, `evidence_versions`, `critic_verdict_history`, `revision_history`, `dependencies`, and `authoritative_integration_status`; every immutable path and digest; and the exact artifact and evidence version covered by each approval.
@@ -75,3 +78,7 @@ On resume:
 6. Resume from that transition only. If consistency or ownership cannot be established, emit `BLOCKED` with the validation evidence.
 
 Never infer a verified state from a prose summary or restart over unexamined partial work.
+
+## Filesystem boundary
+
+Run roots and artifact components that are symlinks, Windows junctions, or other reparse points are rejected. On platforms with `dir_fd` and `O_NOFOLLOW`, secure reads traverse components through pinned directory descriptors and verify handle identity. Atomic writes and all platforms re-check parent, path, and open-handle identity at open, read, and replace boundaries and fail closed on an observable swap. Python 3.11 on Windows does not expose a portable open-relative/no-follow directory-handle API, so a privileged hostile local writer that can swap a directory away and back entirely between identity checks is outside the enforceable boundary; grant write access to `.ultra-loop` only to the trusted operator. Observable swaps, persistent junctions/reparse points, and identity changes are rejected.

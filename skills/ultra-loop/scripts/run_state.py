@@ -160,6 +160,8 @@ PLAN_FIELDS = (
 )
 BRIEF_FIELDS = (
     "Task identifier",
+    "Owner",
+    "Worker context ID",
     "Objective",
     "Requirements and plan references",
     "Exact ownership boundaries",
@@ -228,6 +230,14 @@ class RevisionConflict(ValueError):
     """Raised when another writer changed a ledger during a transaction."""
 
 
+def _require_supported_schema(data: dict[str, object]) -> None:
+    version = data.get("schema_version", 0)
+    if version != SCHEMA_VERSION:
+        raise ValueError(
+            f"unsupported durable schema version {version}; migration required"
+        )
+
+
 def slugify_task(task: str) -> str:
     """Return a bounded filesystem-safe task label."""
     normalized = unicodedata.normalize("NFKD", task).encode("ascii", "ignore").decode()
@@ -248,6 +258,93 @@ def _is_reparse(path: Path) -> bool:
 def _reject_reparse(path: Path, label: str) -> None:
     if _is_reparse(path):
         raise ValueError(f"{label} must not be a symlink, junction, or reparse point")
+
+
+def _identity(metadata: os.stat_result) -> tuple[int, int, int]:
+    return (metadata.st_dev, metadata.st_ino, stat.S_IFMT(metadata.st_mode))
+
+
+def _stable_file_fingerprint(metadata: os.stat_result) -> tuple[int, ...]:
+    return (
+        *_identity(metadata),
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
+    )
+
+
+def _containing_run(path: Path) -> Path | None:
+    """Return the lexical run root without resolving attacker-controlled names."""
+    absolute = path.absolute()
+    for candidate in (absolute, *absolute.parents):
+        if candidate.parent.name == "runs" and candidate.parent.parent.name == ".ultra-loop":
+            return candidate
+    return None
+
+
+def _check_lexical_chain(run: Path, path: Path, label: str) -> None:
+    try:
+        relative = path.absolute().relative_to(run.absolute())
+    except ValueError as error:
+        raise ValueError(f"{label} is outside the run root") from error
+    _secure_run_dir(run)
+    current = run
+    for part in relative.parts:
+        current = current / part
+        _reject_reparse(current, label)
+
+
+@contextlib.contextmanager
+def _secure_read_descriptor(path: Path, label: str) -> Iterator[tuple[int, os.stat_result]]:
+    """Open a regular file without following names and detect observable swaps."""
+    path = path.absolute()
+    run = _containing_run(path)
+    if run is not None:
+        _check_lexical_chain(run, path, label)
+    _reject_reparse(path.parent, f"parent of {label}")
+    _reject_reparse(path, label)
+    parent_before = os.lstat(path.parent)
+    path_before = os.lstat(path)
+    descriptor: int | None = None
+    opened_directories: list[int] = []
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        supports_dir_fd = os.name != "nt" and os.open in os.supports_dir_fd
+        if run is not None and supports_dir_fd:
+            directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            directory = os.open(run, directory_flags)
+            opened_directories.append(directory)
+            if _identity(os.fstat(directory)) != _identity(os.lstat(run)):
+                raise ValueError(f"{label} run-root identity changed during secure open")
+            parts = path.relative_to(run).parts
+            for part in parts[:-1]:
+                directory = os.open(part, directory_flags, dir_fd=directory)
+                opened_directories.append(directory)
+            descriptor = os.open(parts[-1], flags, dir_fd=directory)
+        else:
+            descriptor = os.open(path, flags)
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode):
+            raise ValueError(f"{label} must be a regular file")
+        if _identity(opened) != _identity(path_before):
+            raise ValueError(f"{label} identity changed during secure open")
+        yield descriptor, opened
+        after_descriptor = os.fstat(descriptor)
+        if _stable_file_fingerprint(after_descriptor) != _stable_file_fingerprint(opened):
+            raise ValueError(f"{label} changed during secure read")
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        for directory in reversed(opened_directories):
+            os.close(directory)
+    if run is not None:
+        _check_lexical_chain(run, path, label)
+    _reject_reparse(path.parent, f"parent of {label}")
+    _reject_reparse(path, label)
+    if _identity(os.lstat(path.parent)) != _identity(parent_before):
+        raise ValueError(f"parent of {label} identity changed during secure read")
+    if _stable_file_fingerprint(os.lstat(path)) != _stable_file_fingerprint(path_before):
+        raise ValueError(f"{label} identity changed during secure read")
 
 
 def _chmod_private(path: Path, mode: int) -> None:
@@ -274,25 +371,69 @@ def _fsync_directory(path: Path) -> None:
 
 def _write_bytes_atomic(path: Path, content: bytes) -> None:
     _reject_reparse(path.parent, f"parent of {path.name}")
+    parent_before = os.lstat(path.parent)
+    if not stat.S_ISDIR(parent_before.st_mode):
+        raise ValueError(f"parent of {path.name} is not a directory")
     if path.exists() or _is_reparse(path):
         _reject_reparse(path, path.name)
-    descriptor, temporary_name = tempfile.mkstemp(
-        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
-    )
+    parent_descriptor: int | None = None
+    replace_relative = os.name != "nt" and os.replace in os.supports_dir_fd
+    if replace_relative:
+        parent_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        parent_descriptor = os.open(path.parent, parent_flags)
+        if _identity(os.fstat(parent_descriptor)) != _identity(parent_before):
+            os.close(parent_descriptor)
+            raise ValueError(f"parent of {path.name} identity changed before temp creation")
+    try:
+        descriptor, temporary_name = tempfile.mkstemp(
+            dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+        )
+    except BaseException:
+        if parent_descriptor is not None:
+            os.close(parent_descriptor)
+        raise
     try:
         _chmod_private(Path(temporary_name), 0o600)
         with os.fdopen(descriptor, "wb") as temporary:
             temporary.write(content)
             temporary.flush()
             os.fsync(temporary.fileno())
-        os.replace(temporary_name, path)
+        _reject_reparse(path.parent, f"parent of {path.name}")
+        if _identity(os.lstat(path.parent)) != _identity(parent_before):
+            raise ValueError(f"parent of {path.name} identity changed before replace")
+        if path.exists() or _is_reparse(path):
+            _reject_reparse(path, path.name)
+        if parent_descriptor is not None:
+            os.replace(
+                Path(temporary_name).name,
+                path.name,
+                src_dir_fd=parent_descriptor,
+                dst_dir_fd=parent_descriptor,
+            )
+        else:
+            os.replace(temporary_name, path)
+        _reject_reparse(path.parent, f"parent of {path.name}")
+        if _identity(os.lstat(path.parent)) != _identity(parent_before):
+            raise ValueError(f"parent of {path.name} identity changed during replace")
+        _reject_reparse(path, path.name)
         _fsync_directory(path.parent)
     except BaseException:
         try:
-            os.unlink(temporary_name)
-        except FileNotFoundError:
+            if parent_descriptor is not None:
+                os.unlink(Path(temporary_name).name, dir_fd=parent_descriptor)
+            # Never follow a lexical temp name after a Windows parent swap; it
+            # may now designate attacker-controlled content elsewhere.
+            elif (
+                not _is_reparse(path.parent)
+                and _identity(os.lstat(path.parent)) == _identity(parent_before)
+            ):
+                os.unlink(temporary_name)
+        except (FileNotFoundError, OSError):
             pass
         raise
+    finally:
+        if parent_descriptor is not None:
+            os.close(parent_descriptor)
 
 
 def _write_json_atomic(path: Path, data: dict[str, object]) -> None:
@@ -381,6 +522,13 @@ def _safe_relative(relative: object, label: str) -> str:
     return relative
 
 
+def _paths_overlap(first: str, second: str) -> bool:
+    first_parts = PurePosixPath(first).parts
+    second_parts = PurePosixPath(second).parts
+    common = min(len(first_parts), len(second_parts))
+    return first_parts[:common] == second_parts[:common]
+
+
 def _secure_artifact(
     run_dir: Path, relative: object, label: str, *, directory: bool = False
 ) -> tuple[str, Path]:
@@ -400,32 +548,21 @@ def _secure_artifact(
 
 
 def _sha256(path: Path) -> str:
-    _reject_reparse(path, "artifact")
     digest = hashlib.sha256()
-    # ``os.open`` defaults to text mode on Windows unless O_BINARY is explicit;
-    # digests must cover the exact persisted bytes on every platform.
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_BINARY", 0)
-    )
-    descriptor = os.open(path, flags)
-    try:
-        metadata = os.fstat(descriptor)
-        if not stat.S_ISREG(metadata.st_mode):
-            raise ValueError("artifact must be a regular file")
+    with _secure_read_descriptor(path, "artifact") as (descriptor, _):
         while True:
             chunk = os.read(descriptor, 1024 * 1024)
             if not chunk:
                 break
             digest.update(chunk)
-    finally:
-        os.close(descriptor)
     return digest.hexdigest()
 
 
 def _tree_manifest(path: Path) -> tuple[list[dict[str, object]], str]:
     _reject_reparse(path, "evidence directory")
+    directory_before = os.lstat(path)
+    if not stat.S_ISDIR(directory_before.st_mode):
+        raise ValueError("evidence directory must be a directory")
     records: list[dict[str, object]] = []
     for item in sorted(path.rglob("*"), key=lambda candidate: candidate.as_posix()):
         _reject_reparse(item, "evidence artifact")
@@ -433,24 +570,38 @@ def _tree_manifest(path: Path) -> tuple[list[dict[str, object]], str]:
             continue
         if not item.is_file():
             raise ValueError("evidence tree contains a non-regular file")
+        digest = _sha256(item)
+        metadata = os.lstat(item)
         records.append(
             {
                 "path": item.relative_to(path).as_posix(),
-                "sha256": _sha256(item),
-                "size": item.stat().st_size,
+                "sha256": digest,
+                "size": metadata.st_size,
             }
         )
     if not records:
         raise ValueError("evidence directory must contain at least one file")
+    _reject_reparse(path, "evidence directory")
+    if _identity(os.lstat(path)) != _identity(directory_before):
+        raise ValueError("evidence directory identity changed during manifesting")
     canonical = json.dumps(records, separators=(",", ":"), sort_keys=True).encode()
     return records, hashlib.sha256(canonical).hexdigest()
 
 
+def _read_bytes_secure(path: Path, label: str) -> bytes:
+    chunks: list[bytes] = []
+    with _secure_read_descriptor(path, label) as (descriptor, _):
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _load_json(path: Path, label: str) -> object:
-    _reject_reparse(path, label)
     try:
-        with path.open(encoding="utf-8") as data_file:
-            return json.load(data_file)
+        return json.loads(_read_bytes_secure(path, label).decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ValueError(f"invalid JSON artifact: {label}") from error
 
@@ -458,9 +609,15 @@ def _load_json(path: Path, label: str) -> object:
 def _parse_markdown(
     path: Path, heading: str, fields: tuple[str, ...], label: str
 ) -> dict[str, str]:
-    _reject_reparse(path, label)
+    return _parse_markdown_bound(path, heading, fields, label)[0]
+
+
+def _parse_markdown_bound(
+    path: Path, heading: str, fields: tuple[str, ...], label: str
+) -> tuple[dict[str, str], str]:
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        content = _read_bytes_secure(path, label)
+        lines = content.decode("utf-8").splitlines()
     except (OSError, UnicodeDecodeError) as error:
         raise ValueError(f"{label} is not readable UTF-8") from error
     if not lines or lines[0] != f"# {heading}":
@@ -479,27 +636,29 @@ def _parse_markdown(
         if expected in parsed:
             raise ValueError(f"{label} duplicates field {expected}")
         parsed[expected] = value
-    return parsed
+    return parsed, hashlib.sha256(content).hexdigest()
 
 
 def _requirements(run: Path) -> tuple[dict[str, str], str]:
     _, path = _secure_artifact(run, "requirements.md", "requirements")
-    values = _parse_markdown(
+    values, digest = _parse_markdown_bound(
         path, "Requirements Specification", REQUIREMENTS_FIELDS, "Requirements Specification"
     )
     if values["Remaining unknowns"] != "[]":
         raise ValueError("Requirements Specification Remaining unknowns must be []")
     if not IDENTIFIER.fullmatch(values["Requirements revision"]):
         raise ValueError("Requirements Specification has invalid revision")
-    return values, _sha256(path)
+    return values, digest
 
 
 def _plan(run: Path) -> tuple[dict[str, str], str]:
     _, path = _secure_artifact(run, "plan.md", "plan")
-    values = _parse_markdown(path, "Implementation Plan", PLAN_FIELDS, "Implementation Plan")
+    values, digest = _parse_markdown_bound(
+        path, "Implementation Plan", PLAN_FIELDS, "Implementation Plan"
+    )
     if not IDENTIFIER.fullmatch(values["Plan revision"]):
         raise ValueError("Implementation Plan has invalid revision")
-    return values, _sha256(path)
+    return values, digest
 
 
 def _parse_utc(value: object) -> datetime | None:
@@ -561,6 +720,7 @@ def _read_status_unlocked(run: Path) -> dict[str, object]:
     status = _load_json(path, "status.json")
     if not isinstance(status, dict):
         raise ValueError("status must be a JSON object")
+    _require_supported_schema(status)
     return status
 
 
@@ -584,6 +744,7 @@ def _read_ledger(run: Path, task_id: str) -> dict[str, object]:
     ledger = _load_json(path, f"tasks/{task_id}/ledger.json")
     if not isinstance(ledger, dict):
         raise ValueError(f"task {task_id} ledger is not an object")
+    _require_supported_schema(ledger)
     return ledger
 
 
@@ -595,6 +756,39 @@ def _write_ledger(
         raise RevisionConflict(f"task {task_id} ledger revision changed during transaction")
     ledger["revision"] = expected_revision + 1
     _write_json_atomic(run / f"tasks/{task_id}/ledger.json", ledger)
+
+
+def _repair_task_pointers_unlocked(
+    run: Path, task_id: str, ledger: dict[str, object]
+) -> None:
+    """Roll authoritative ledger pointers forward after an interrupted publish."""
+    errors = _task_errors(run, task_id, ledger, check_pointers=False)
+    if errors:
+        raise ValueError("cannot repair task pointers: " + "; ".join(errors))
+    artifacts = ledger.get("artifact_versions", [])
+    if artifacts:
+        current = artifacts[-1]
+        _write_json_atomic(
+            run / f"tasks/{task_id}/result.md",
+            {
+                "schema_version": SCHEMA_VERSION,
+                "version": current["version"],
+                "path": current["path"],
+                "sha256": current["sha256"],
+            },
+        )
+    critics = ledger.get("critic_verdict_history", [])
+    if critics:
+        current = critics[-1]
+        _write_json_atomic(
+            run / f"tasks/{task_id}/critic.md",
+            {
+                "schema_version": SCHEMA_VERSION,
+                "record_id": current["record_id"],
+                "path": current["path"],
+                "sha256": current["sha256"],
+            },
+        )
 
 
 def _valid_identifier(value: object, label: str) -> str:
@@ -718,7 +912,14 @@ def create_run(
     with _exclusive_lock(private / ".init.lock"):
         ignore = private / ".gitignore"
         _reject_reparse(ignore, ".gitignore")
-        existing = ignore.read_text(encoding="utf-8") if ignore.exists() else ""
+        try:
+            existing = (
+                _read_bytes_secure(ignore, ".gitignore").decode("utf-8")
+                if ignore.exists()
+                else ""
+            )
+        except UnicodeDecodeError as error:
+            raise ValueError(".gitignore is not readable UTF-8") from error
         lines = existing.splitlines()
         if "runs/" not in lines:
             merged = existing
@@ -819,9 +1020,15 @@ def create_task(run_dir: Path, task_spec: dict[str, object]) -> dict[str, object
         )
         if brief_relative != f"tasks/{task_id}/brief.md":
             raise ValueError("task brief must use its canonical task path")
-        brief = _parse_markdown(brief_path, "Task Brief", BRIEF_FIELDS, "Task Brief")
+        brief, brief_digest = _parse_markdown_bound(
+            brief_path, "Task Brief", BRIEF_FIELDS, "Task Brief"
+        )
         if brief["Task identifier"] != task_id:
             raise ValueError("Task Brief task identifier does not match")
+        if brief["Owner"] != owner:
+            raise ValueError("Task Brief owner does not match assignment")
+        if brief["Worker context ID"] != worker_context:
+            raise ValueError("Task Brief worker context does not match assignment")
         ledger_path = run / f"tasks/{task_id}/ledger.json"
         if ledger_path.exists() or _is_reparse(ledger_path):
             raise ValueError(f"task {task_id} already exists")
@@ -833,7 +1040,7 @@ def create_task(run_dir: Path, task_spec: dict[str, object]) -> dict[str, object
             "state": "ASSIGNED",
             "owner": owner,
             "worker_context_id": worker_context,
-            "brief": {"path": brief_relative, "sha256": _sha256(brief_path)},
+            "brief": {"path": brief_relative, "sha256": brief_digest},
             "requirements": {
                 "revision": requirements["Requirements revision"],
                 "path": "requirements.md",
@@ -902,17 +1109,17 @@ def append_task_result(
         expected_evidence = f"tasks/{task_id}/evidence/{evidence_version}"
         if evidence_relative != expected_evidence:
             raise ValueError("worker evidence must use its canonical immutable path")
-        if any(record.get("version") == result_version for record in ledger.get("artifact_versions", [])):
-            raise ValueError("result version already exists in the ledger")
-        if any(record.get("version") == evidence_version for record in ledger.get("evidence_versions", [])):
-            raise ValueError("evidence version already exists in the ledger")
-        result = _parse_markdown(
+        result, artifact_digest = _parse_markdown_bound(
             artifact_path, "Worker Result", RESULT_FIELDS, "Worker Result"
         )
         if result["Task identifier"] != task_id:
             raise ValueError("Worker Result task identifier does not match")
         if result["Worker context ID"] != worker_context:
             raise ValueError("Worker Result context does not match")
+        if result["Owner"] != ledger.get("owner"):
+            raise ValueError("Worker Result owner does not match assignment")
+        if result["State"] != "READY_FOR_CRITIC":
+            raise ValueError("Worker Result state must be READY_FOR_CRITIC")
         requirements = ledger.get("requirements", {})
         plan = ledger.get("plan", {})
         if result["Requirements revision"] != requirements.get("revision"):
@@ -920,9 +1127,53 @@ def append_task_result(
         if result["Plan revision"] != plan.get("revision"):
             raise ValueError("Worker Result plan revision does not match")
         files, tree_digest = _tree_manifest(evidence_dir)
-        artifact_digest = _sha256(artifact_path)
+        existing_artifact = next(
+            (
+                record
+                for record in ledger.get("artifact_versions", [])
+                if record.get("version") == result_version
+            ),
+            None,
+        )
+        existing_evidence = next(
+            (
+                record
+                for record in ledger.get("evidence_versions", [])
+                if record.get("version") == evidence_version
+            ),
+            None,
+        )
+        if existing_artifact is not None or existing_evidence is not None:
+            attempts = ledger.get("attempts", [])
+            revisions = ledger.get("revision_history", [])
+            current_attempt = attempts[-1] if attempts else None
+            current_revision = revisions[-1] if revisions else None
+            retry_matches = (
+                existing_artifact is not None
+                and existing_evidence is not None
+                and existing_artifact.get("path") == artifact_relative
+                and existing_artifact.get("sha256") == artifact_digest
+                and existing_evidence.get("path") == evidence_relative
+                and existing_evidence.get("tree_sha256") == tree_digest
+                and existing_evidence.get("files") == files
+                and ledger.get("artifact_versions", [])[-1] == existing_artifact
+                and ledger.get("evidence_versions", [])[-1] == existing_evidence
+                and isinstance(current_attempt, dict)
+                and current_attempt.get("worker_context_id") == worker_context
+                and current_attempt.get("result_version") == result_version
+                and current_attempt.get("evidence_version") == evidence_version
+                and isinstance(current_revision, dict)
+                and current_revision.get("reason") == reason_text
+                and current_revision.get("to") == result_version
+            )
+            if not retry_matches:
+                raise ValueError("result or evidence version already exists with different content")
+            _repair_task_pointers_unlocked(run, task_id, ledger)
+            return ledger
         recorded_at = _next_timestamp(status, ledger)
         attempt_number = len(ledger.get("attempts", [])) + 1
+        if result["Attempt"] != str(attempt_number):
+            raise ValueError("Worker Result attempt does not match ledger sequence")
         previous = None
         artifacts = ledger.get("artifact_versions", [])
         if artifacts:
@@ -1009,6 +1260,31 @@ def record_critic_verdict(
         _valid_identifier(evidence_version, "evidence version")
         if verdict not in {"APPROVE", "REVISE", "BLOCKED"}:
             raise ValueError("critic verdict must be APPROVE, REVISE, or BLOCKED")
+        existing_record = next(
+            (
+                record
+                for record in ledger.get("critic_verdict_history", [])
+                if isinstance(record, dict) and record.get("record_id") == record_id
+            ),
+            None,
+        )
+        if existing_record is not None:
+            expected_path = f"tasks/{task_id}/critics/{record_id}.md"
+            _, existing_path = _secure_artifact(run, critic_path, "critic record")
+            retry_matches = (
+                critic_path == expected_path
+                and existing_record.get("path") == expected_path
+                and existing_record.get("critic_context_id") == context_id
+                and existing_record.get("artifact_version") == artifact_version
+                and existing_record.get("evidence_version") == evidence_version
+                and existing_record.get("verdict") == verdict
+                and existing_record.get("sha256") == _sha256(existing_path)
+                and ledger.get("critic_verdict_history", [])[-1] == existing_record
+            )
+            if not retry_matches:
+                raise ValueError("critic record id already exists with different content")
+            _repair_task_pointers_unlocked(run, task_id, ledger)
+            return ledger
         if context_id == ledger.get("worker_context_id") or any(
             context_id == attempt.get("worker_context_id")
             for attempt in ledger.get("attempts", [])
@@ -1021,12 +1297,6 @@ def record_critic_verdict(
             if isinstance(record, dict)
         ):
             raise ValueError("each critic verdict requires a fresh distinct context")
-        if any(
-            record_id == record.get("record_id")
-            for record in ledger.get("critic_verdict_history", [])
-            if isinstance(record, dict)
-        ):
-            raise ValueError("critic record id already exists")
         artifacts = ledger.get("artifact_versions", [])
         evidence_records = ledger.get("evidence_versions", [])
         if not artifacts or artifacts[-1].get("version") != artifact_version:
@@ -1047,7 +1317,7 @@ def record_critic_verdict(
         critic_relative, critic_file = _secure_artifact(run, critic_path, "critic record")
         if critic_relative != f"tasks/{task_id}/critics/{record_id}.md":
             raise ValueError("critic record must use its canonical immutable path")
-        critic = _parse_markdown(
+        critic, critic_digest = _parse_markdown_bound(
             critic_file, "Critic Verdict", CRITIC_FIELDS, "Critic Verdict"
         )
         expected_values = {
@@ -1071,7 +1341,7 @@ def record_critic_verdict(
         record = {
             "record_id": record_id,
             "path": critic_relative,
-            "sha256": _sha256(critic_file),
+            "sha256": critic_digest,
             "critic_context_id": context_id,
             "artifact_version": artifact_version,
             "artifact_sha256": artifact["sha256"],
@@ -1162,7 +1432,9 @@ def _pointer_errors(
     return errors
 
 
-def _task_errors(run: Path, task_id: str, ledger: object) -> list[str]:
+def _task_errors(
+    run: Path, task_id: str, ledger: object, *, check_pointers: bool = True
+) -> list[str]:
     label = f"task {task_id}"
     errors: list[str] = []
     if not isinstance(ledger, dict):
@@ -1186,16 +1458,34 @@ def _task_errors(run: Path, task_id: str, ledger: object) -> list[str]:
             _string_list(ledger.get(field), f"{label} {field}", allow_empty=field == "dependencies")
         except ValueError as error:
             errors.append(str(error))
+    ownership = ledger.get("ownership")
+    if isinstance(ownership, list):
+        safe_ownership: list[str] = []
+        for boundary in ownership:
+            try:
+                safe_ownership.append(_safe_relative(boundary, f"{label} ownership boundary"))
+            except ValueError as error:
+                errors.append(str(error))
+        for index, first in enumerate(safe_ownership):
+            for second in safe_ownership[index + 1 :]:
+                if _paths_overlap(first, second):
+                    errors.append(f"{label} has overlap ownership {first} and {second}")
     brief = ledger.get("brief")
     if not isinstance(brief, dict) or set(brief) != {"path", "sha256"}:
         errors.append(f"{label} brief binding is invalid")
     else:
         try:
             _, brief_path = _secure_artifact(run, brief.get("path"), f"{label} brief")
-            parsed = _parse_markdown(brief_path, "Task Brief", BRIEF_FIELDS, f"{label} Task Brief")
+            parsed, brief_digest = _parse_markdown_bound(
+                brief_path, "Task Brief", BRIEF_FIELDS, f"{label} Task Brief"
+            )
             if parsed["Task identifier"] != task_id:
                 errors.append(f"{label} Task Brief identifier does not match")
-            if _sha256(brief_path) != brief.get("sha256"):
+            if parsed["Owner"] != ledger.get("owner"):
+                errors.append(f"{label} Task Brief owner does not match ledger")
+            if parsed["Worker context ID"] != ledger.get("worker_context_id"):
+                errors.append(f"{label} Task Brief worker context does not match ledger")
+            if brief_digest != brief.get("sha256"):
                 errors.append(f"{label} brief digest does not match")
         except ValueError as error:
             errors.append(str(error))
@@ -1255,22 +1545,33 @@ def _task_errors(run: Path, task_id: str, ledger: object) -> list[str]:
         artifact_by_version[version] = record
         try:
             _, artifact_path = _secure_artifact(run, record.get("path"), f"{label} artifact {version}")
-            if _sha256(artifact_path) != record.get("sha256"):
-                errors.append(f"{label} artifact digest does not match for {version}")
-            result = _parse_markdown(
+            if record.get("path") != f"tasks/{task_id}/results/{version}.md":
+                errors.append(f"{label} artifact {version} path is not canonical")
+            result, artifact_digest = _parse_markdown_bound(
                 artifact_path,
                 "Worker Result",
                 RESULT_FIELDS,
                 f"{label} Worker Result {version}",
             )
+            if artifact_digest != record.get("sha256"):
+                errors.append(f"{label} artifact digest does not match for {version}")
             if result["Task identifier"] != task_id:
                 errors.append(f"{label} Worker Result {version} task id does not match")
+            if result["State"] != "READY_FOR_CRITIC":
+                errors.append(f"{label} Worker Result {version} state is invalid")
+            if result["Owner"] != ledger.get("owner"):
+                errors.append(f"{label} Worker Result {version} owner does not match ledger")
             if result["Requirements revision"] != requirements_binding.get("revision"):
                 errors.append(f"{label} Worker Result {version} requirements revision is stale")
             if result["Plan revision"] != plan_binding.get("revision"):
                 errors.append(f"{label} Worker Result {version} plan revision is stale")
         except ValueError as error:
             errors.append(str(error))
+            try:
+                if _sha256(artifact_path) != record.get("sha256"):
+                    errors.append(f"{label} artifact digest does not match for {version}")
+            except (OSError, ValueError):
+                pass
         artifact_time = _parse_utc(record.get("recorded_at"))
         if artifact_time is None:
             errors.append(f"{label} artifact record {version} has invalid timestamp")
@@ -1289,6 +1590,8 @@ def _task_errors(run: Path, task_id: str, ledger: object) -> list[str]:
         evidence_by_version[version] = record
         try:
             _, evidence_path = _secure_artifact(run, record.get("path"), f"{label} evidence {version}", directory=True)
+            if record.get("path") != f"tasks/{task_id}/evidence/{version}":
+                errors.append(f"{label} evidence {version} path is not canonical")
             files, digest = _tree_manifest(evidence_path)
             if files != record.get("files") or digest != record.get("tree_sha256"):
                 errors.append(f"{label} evidence tree digest does not match for {version}")
@@ -1311,6 +1614,26 @@ def _task_errors(run: Path, task_id: str, ledger: object) -> list[str]:
             errors.append(f"{label} attempt {index} has invalid sequence")
         if attempt.get("result_version") not in artifact_by_version or attempt.get("evidence_version") not in evidence_by_version:
             errors.append(f"{label} attempt {index} references unknown immutable versions")
+        artifact_record = artifact_by_version.get(attempt.get("result_version"))
+        if artifact_record is not None:
+            try:
+                _, result_path = _secure_artifact(
+                    run, artifact_record.get("path"), f"{label} attempt result"
+                )
+                result_values, result_digest = _parse_markdown_bound(
+                    result_path,
+                    "Worker Result",
+                    RESULT_FIELDS,
+                    f"{label} attempt Worker Result",
+                )
+                if result_digest != artifact_record.get("sha256"):
+                    errors.append(f"{label} attempt {index} result digest does not match")
+                if result_values["Worker context ID"] != attempt.get("worker_context_id"):
+                    errors.append(f"{label} attempt {index} worker context does not match result")
+                if result_values["Attempt"] != str(index + 1):
+                    errors.append(f"{label} attempt {index} number does not match result")
+            except ValueError as error:
+                errors.append(str(error))
         attempt_time = _parse_utc(attempt.get("recorded_at"))
         if attempt_time is None:
             errors.append(f"{label} attempt {index} has invalid timestamp")
@@ -1348,14 +1671,16 @@ def _task_errors(run: Path, task_id: str, ledger: object) -> list[str]:
             errors.append(f"{label} critic record {record_id} evidence binding is stale")
         try:
             _, critic_path = _secure_artifact(run, record.get("path"), f"{label} critic record {record_id}")
-            if _sha256(critic_path) != record.get("sha256"):
-                errors.append(f"{label} critic record {record_id} digest does not match")
-            critic = _parse_markdown(
+            if record.get("path") != f"tasks/{task_id}/critics/{record_id}.md":
+                errors.append(f"{label} critic record {record_id} path is not canonical")
+            critic, critic_digest = _parse_markdown_bound(
                 critic_path,
                 "Critic Verdict",
                 CRITIC_FIELDS,
                 f"{label} Critic Verdict {record_id}",
             )
+            if critic_digest != record.get("sha256"):
+                errors.append(f"{label} critic record {record_id} digest does not match")
             critic_expected = {
                 "Critic record ID": record_id,
                 "Critic context ID": context_id,
@@ -1397,17 +1722,35 @@ def _task_errors(run: Path, task_id: str, ledger: object) -> list[str]:
     check_strict_times(critic_times, "critic")
     if isinstance(revisions, list):
         revision_times: list[datetime] = []
+        if len(revisions) != len(artifacts) + 1:
+            errors.append(f"{label} revision history length does not match result events")
         for index, entry in enumerate(revisions):
             if not isinstance(entry, dict) or set(entry) != {"from", "to", "reason", "at"}:
                 errors.append(f"{label} revision history entry {index} has invalid fields")
                 continue
+            if index == 0:
+                if entry.get("from") is not None or entry.get("to") is not None:
+                    errors.append(f"{label} revision history assignment entry is invalid")
+            elif index <= len(artifacts):
+                expected_from = artifacts[index - 2].get("version") if index > 1 else None
+                expected_to = artifacts[index - 1].get("version")
+                if entry.get("from") != expected_from or entry.get("to") != expected_to:
+                    errors.append(
+                        f"{label} revision history entry {index} does not match immutable versions"
+                    )
+                if entry.get("at") != artifacts[index - 1].get("recorded_at"):
+                    errors.append(
+                        f"{label} revision history entry {index} timestamp does not match result event"
+                    )
+            if not isinstance(entry.get("reason"), str) or not entry.get("reason", "").strip():
+                errors.append(f"{label} revision history entry {index} has no reason")
             parsed_time = _parse_utc(entry.get("at"))
             if parsed_time is None:
                 errors.append(f"{label} revision history entry {index} has invalid timestamp")
             else:
                 revision_times.append(parsed_time)
         check_strict_times(revision_times, "revision history")
-    if artifacts:
+    if artifacts and check_pointers:
         current = artifacts[-1]
         expected = {
             "schema_version": SCHEMA_VERSION,
@@ -1416,7 +1759,7 @@ def _task_errors(run: Path, task_id: str, ledger: object) -> list[str]:
             "sha256": current.get("sha256"),
         }
         errors.extend(_pointer_errors(run, task_id, "result", expected))
-    if critics:
+    if critics and check_pointers:
         current_critic = critics[-1]
         expected = {
             "schema_version": SCHEMA_VERSION,
@@ -1448,6 +1791,34 @@ def _task_errors(run: Path, task_id: str, ledger: object) -> list[str]:
                 or integration.get("evidence_version") != current_evidence.get("version")
             ):
                 errors.append(f"{label} current approval coverage is stale or incomplete")
+    expected_revision = len(attempts) + len(critics)
+    if isinstance(integration, dict) and integration.get("status") == "INTEGRATED":
+        expected_revision += 1
+    if ledger.get("revision") != expected_revision:
+        errors.append(
+            f"{label} revision {ledger.get('revision')} does not match committed event count {expected_revision}"
+        )
+    expected_state = "ASSIGNED"
+    if artifacts:
+        expected_state = "RESULT_READY"
+    if critics and artifacts and evidence_versions:
+        current_critic = critics[-1]
+        if (
+            current_critic.get("artifact_version") == artifacts[-1].get("version")
+            and current_critic.get("evidence_version") == evidence_versions[-1].get("version")
+        ):
+            verdict = current_critic.get("verdict")
+            expected_state = {
+                "APPROVE": "APPROVED",
+                "REVISE": "REVISE",
+                "BLOCKED": "BLOCKED",
+            }.get(verdict, expected_state)
+    if isinstance(integration, dict) and integration.get("status") == "INTEGRATED":
+        expected_state = "INTEGRATED"
+    if ledger.get("state") != expected_state:
+        errors.append(
+            f"{label} state {ledger.get('state')} does not match derived state {expected_state}"
+        )
     return errors
 
 
@@ -1470,9 +1841,14 @@ def _all_tasks(run: Path) -> tuple[dict[str, dict[str, object]], list[str]]:
             errors.append(str(error))
             continue
         if isinstance(ledger, dict):
+            try:
+                _require_supported_schema(ledger)
+            except ValueError as error:
+                errors.append(f"task {task_id}: {error}")
+                continue
             ledgers[task_id] = ledger
         errors.extend(_task_errors(run, task_id, ledger))
-    all_ownership: dict[str, str] = {}
+    all_ownership: list[tuple[str, str]] = []
     for task_id, ledger in ledgers.items():
         dependencies = ledger.get("dependencies", [])
         if isinstance(dependencies, list):
@@ -1486,10 +1862,17 @@ def _all_tasks(run: Path) -> tuple[dict[str, dict[str, object]], list[str]]:
             for boundary in ownership:
                 if not isinstance(boundary, str):
                     continue
-                prior = all_ownership.get(boundary)
-                if prior is not None and prior != task_id:
-                    errors.append(f"tasks {prior} and {task_id} overlap ownership {boundary}")
-                all_ownership[boundary] = task_id
+                try:
+                    safe_boundary = _safe_relative(boundary, f"task {task_id} ownership boundary")
+                except ValueError:
+                    continue
+                for prior_boundary, prior_task in all_ownership:
+                    if prior_task != task_id and _paths_overlap(prior_boundary, safe_boundary):
+                        errors.append(
+                            f"tasks {prior_task} and {task_id} overlap ownership "
+                            f"{prior_boundary} and {safe_boundary}"
+                        )
+                all_ownership.append((safe_boundary, task_id))
     visiting: set[str] = set()
     visited: set[str] = set()
 
@@ -1742,10 +2125,12 @@ def _validate_unlocked(
     if not isinstance(manifest, dict):
         errors.append("manifest is not a JSON object")
     else:
+        try:
+            _require_supported_schema(manifest)
+        except ValueError as error:
+            errors.append(str(error))
         if set(manifest) != MANIFEST_FIELDS:
             errors.append("manifest has invalid fields")
-        if manifest.get("schema_version") != SCHEMA_VERSION:
-            errors.append("manifest has invalid schema version")
         if manifest.get("run_id") != run.name:
             errors.append("manifest run_id does not match run directory")
         if not isinstance(manifest.get("task"), str) or not manifest.get("task", "").strip():
@@ -1868,6 +2253,35 @@ def validate_run(run_dir: Path) -> list[str]:
     """Return every deterministic recovery inconsistency."""
     try:
         with _run_lock(run_dir) as run:
+            return _validate_unlocked(run)
+    except ValueError as error:
+        return [str(error)]
+
+
+def repair_run(run_dir: Path) -> list[str]:
+    """Rebuild derived task pointers from authoritative, validated ledgers."""
+    try:
+        with _run_lock(run_dir) as run:
+            manifest = _load_json(run / "manifest.json", "manifest.json")
+            if not isinstance(manifest, dict):
+                return ["manifest is not a JSON object"]
+            _require_supported_schema(manifest)
+            _read_status_unlocked(run)
+            ledgers: dict[str, dict[str, object]] = {}
+            errors: list[str] = []
+            for task_dir in _task_directories(run):
+                task_id = task_dir.name
+                try:
+                    ledger = _read_ledger(run, task_id)
+                except ValueError as error:
+                    errors.append(str(error))
+                    continue
+                ledgers[task_id] = ledger
+                errors.extend(_task_errors(run, task_id, ledger, check_pointers=False))
+            if errors:
+                return errors
+            for task_id, ledger in ledgers.items():
+                _repair_task_pointers_unlocked(run, task_id, ledger)
             return _validate_unlocked(run)
     except ValueError as error:
         return [str(error)]
@@ -2175,6 +2589,8 @@ def _build_parser() -> argparse.ArgumentParser:
     integrate.add_argument("--task-id", required=True)
     validate = commands.add_parser("validate", help="check a run for recovery consistency")
     validate.add_argument("--run-dir", required=True, type=Path)
+    repair = commands.add_parser("repair", help="rebuild derived task pointers from ledgers")
+    repair.add_argument("--run-dir", required=True, type=Path)
     return parser
 
 
@@ -2203,8 +2619,12 @@ def main(argv: list[str] | None = None) -> int:
             _print_json(record_critic_verdict(args.run_dir, args.task_id, args.critic_record_id, args.critic_path, args.critic_context_id, args.artifact_version, args.evidence_version, args.verdict))
         elif args.command == "task-integrate":
             _print_json(integrate_task(args.run_dir, args.task_id))
-        else:
+        elif args.command == "validate":
             errors = validate_run(args.run_dir)
+            _print_json({"errors": errors})
+            return 3 if errors else 0
+        else:
+            errors = repair_run(args.run_dir)
             _print_json({"errors": errors})
             return 3 if errors else 0
         return 0

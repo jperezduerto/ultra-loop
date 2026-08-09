@@ -1,6 +1,6 @@
 # Artifact schemas
 
-These are executable contracts enforced by `scripts/run_state.py`. Markdown fields are ordered, occur exactly once, and have non-empty single-line values. JSON objects are closed: unknown or missing fields are invalid. All paths are canonical safe run-relative paths; all digests are lowercase SHA-256 over exact persisted bytes.
+These are executable contracts enforced by `scripts/run_state.py`. Markdown fields are ordered, occur exactly once, and have non-empty single-line values. JSON objects are closed: unknown or missing fields are invalid. All paths are canonical safe run-relative paths; all digests are lowercase SHA-256 over exact persisted bytes. Durable JSON uses `schema_version: 1`; legacy, unversioned, and other versions require an explicit external migration and are never interpreted as version 1.
 
 ## Requirements Specification
 
@@ -91,6 +91,8 @@ The exact durable field names include `clarification_id`, `packet_sha256`, `orig
 ```text
 # Task Brief
 - Task identifier:
+- Owner:
+- Worker context ID:
 - Objective:
 - Requirements and plan references:
 - Exact ownership boundaries:
@@ -166,12 +168,12 @@ The authoritative ledger is `tasks/<task-id>/ledger.json`. The following compati
 
 ### Executable closed ledger
 
-The helper requires the expanded digest-bearing object below. `tasks/<task-id>/result.md` and `tasks/<task-id>/critic.md` are atomic pointer files containing a closed JSON object with the selected version or record identifier, canonical immutable path, and SHA-256. The ledger is authoritative when a pointer, summary, or message disagrees.
+The helper requires the expanded digest-bearing object below. `tasks/<task-id>/result.md` and `tasks/<task-id>/critic.md` are derived atomic pointer files containing a closed JSON object with the selected version or record identifier, canonical immutable path, and SHA-256. The ledger is authoritative when a pointer, summary, or message disagrees. If pointer publication is interrupted after the ledger commit, an exact command retry or `run_state.py repair` reconstructs the pointer without adding another event; conflicting content is rejected.
 
 ```json
 {
   "schema_version": 1,
-  "revision": 3,
+  "revision": 2,
   "task_id": "task-1",
   "state": "APPROVED",
   "owner": "worker-1",
@@ -194,6 +196,8 @@ The helper requires the expanded digest-bearing object below. `tasks/<task-id>/r
 ```
 
 Every new result/evidence pair invalidates integration authority. A new fresh critic record must approve the new exact digests before `task-integrate` can set status to `INTEGRATED`.
+
+The task state is derived, not free-form: no result is `ASSIGNED`; a current result without a current verdict is `RESULT_READY`; the current verdict derives `APPROVED`, `REVISE`, or `BLOCKED`; and a valid integration event derives `INTEGRATED`. Revision is exactly the count of result, critic, and integration events. The assignment owner/context in the brief, every result owner/context/attempt, immutable version sequence, revision history, and integration binding must all agree.
 
 ## Final Verification
 

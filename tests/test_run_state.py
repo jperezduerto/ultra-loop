@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -63,11 +64,19 @@ def write_plan(run: Path, revision: str = "plan-001") -> None:
     )
 
 
-def write_brief(path: Path) -> None:
+def write_brief(
+    path: Path,
+    *,
+    task_id: str = "task-1",
+    owner: str = "worker-1",
+    worker_context: str = "worker-context-1",
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
-        """# Task Brief
-- Task identifier: task-1
+        f"""# Task Brief
+- Task identifier: {task_id}
+- Owner: {owner}
+- Worker context ID: {worker_context}
 - Objective: Produce output.txt.
 - Requirements and plan references: req-001 and plan-001.
 - Exact ownership boundaries: output.txt.
@@ -81,19 +90,26 @@ def write_brief(path: Path) -> None:
     )
 
 
-def write_result(path: Path, content: str = "first result") -> None:
+def write_result(
+    path: Path,
+    content: str = "first result",
+    *,
+    attempt: int = 1,
+    acceptance: str = "PASS",
+    worker_context: str = "worker-context-1",
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         f"""# Worker Result
 - Task identifier: task-1
 - State: READY_FOR_CRITIC
 - Owner: worker-1
-- Worker context ID: worker-context-1
-- Attempt: 1
+- Worker context ID: {worker_context}
+- Attempt: {attempt}
 - Requirements revision: req-001
 - Plan revision: plan-001
 - Produced deliverables: output.txt containing {content}.
-- Acceptance gate results: PASS.
+- Acceptance gate results: {acceptance}.
 - Known limitations: None.
 - Deviations: None.
 - Dependencies discovered: None.
@@ -129,18 +145,21 @@ def write_critic(
     *,
     critic_context: str = "critic-context-1",
     verdict: str = "APPROVE",
+    record_id: str = "c001",
+    artifact_version: str = "r001",
+    evidence_version: str = "e001",
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         f"""# Critic Verdict
-- Critic record ID: c001
+- Critic record ID: {record_id}
 - Critic context ID: {critic_context}
 - Task identifier: task-1
 - Requirements revision: req-001
 - Plan revision: plan-001
-- Artifact version: r001
+- Artifact version: {artifact_version}
 - Artifact SHA-256: {sha256(result)}
-- Evidence version: e001
+- Evidence version: {evidence_version}
 - Evidence tree SHA-256: {evidence_tree(evidence)}
 - Direct artifact and evidence inspection performed: yes
 - Findings by acceptance gate: All gates pass.
@@ -324,18 +343,156 @@ class GateAndLedgerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             fixture = Fixture(Path(tmp))
             fixture.to_executing()
-            result, evidence = fixture.add_result()
+            deliverable = fixture.run / "output.txt"
+            deliverable.write_text("wrong output\n", encoding="utf-8")
+            failing = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "from pathlib import Path; assert Path('output.txt').read_text() == 'verified importer\\n'",
+                ],
+                cwd=fixture.run,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(failing.returncode, 0)
+            result = fixture.run / "tasks/task-1/results/r001.md"
+            evidence = fixture.run / "tasks/task-1/evidence/e001"
+            write_result(result, "wrong output", acceptance="FAIL")
+            write_evidence(
+                evidence,
+                f"exit_code={failing.returncode}\nstdout={failing.stdout}\nstderr={failing.stderr}\n",
+            )
+            MODULE.append_task_result(
+                fixture.run,
+                "task-1",
+                "r001",
+                "tasks/task-1/results/r001.md",
+                "e001",
+                "tasks/task-1/evidence/e001",
+                "worker-context-1",
+                "initial failing result",
+            )
             MODULE.transition_run(
                 fixture.run,
                 "CRITICIZING",
                 "worker result ready",
-                "tasks/task-1/result.md",
+                "tasks/task-1/results/r001.md",
             )
-            critic = fixture.approve(result, evidence)
+            first_critic = fixture.run / "tasks/task-1/critics/c001.md"
+            write_critic(first_critic, result, evidence, verdict="REVISE")
+            MODULE.record_critic_verdict(
+                fixture.run,
+                "task-1",
+                "c001",
+                "tasks/task-1/critics/c001.md",
+                "critic-context-1",
+                "r001",
+                "e001",
+                "REVISE",
+            )
+            with self.assertRaisesRegex(ValueError, "current independent approval"):
+                MODULE.transition_run(
+                    fixture.run,
+                    "INTEGRATING",
+                    "cannot reuse revise verdict",
+                    "tasks/task-1/critic.md",
+                )
+            MODULE.transition_run(
+                fixture.run,
+                "REVISING",
+                "critic required a correction",
+                "tasks/task-1/critics/c001.md",
+            )
+
+            deliverable.write_text("verified importer\n", encoding="utf-8")
+            passing = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "from pathlib import Path; assert Path('output.txt').read_text() == 'verified importer\\n'; print('PASS')",
+                ],
+                cwd=fixture.run,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(passing.returncode, 0, passing.stderr)
+            revised_result = fixture.run / "tasks/task-1/results/r002.md"
+            revised_evidence = fixture.run / "tasks/task-1/evidence/e002"
+            write_result(revised_result, "verified importer", attempt=2)
+            write_evidence(
+                revised_evidence,
+                f"exit_code={passing.returncode}\nstdout={passing.stdout}\nstderr={passing.stderr}\n",
+            )
+            MODULE.append_task_result(
+                fixture.run,
+                "task-1",
+                "r002",
+                "tasks/task-1/results/r002.md",
+                "e002",
+                "tasks/task-1/evidence/e002",
+                "worker-context-1",
+                "corrected deliverable and passing evidence",
+            )
+            with self.assertRaisesRegex(ValueError, "not an allowed transition|approval"):
+                MODULE.transition_run(
+                    fixture.run,
+                    "INTEGRATING",
+                    "stale prior verdict",
+                    "tasks/task-1/critic.md",
+                )
+            MODULE.transition_run(
+                fixture.run,
+                "CRITICIZING",
+                "revised result ready",
+                "tasks/task-1/results/r002.md",
+            )
+            critic = fixture.run / "tasks/task-1/critics/c002.md"
+            write_critic(
+                critic,
+                revised_result,
+                revised_evidence,
+                critic_context="critic-context-1",
+                record_id="c002",
+                artifact_version="r002",
+                evidence_version="e002",
+            )
+            with self.assertRaisesRegex(ValueError, "fresh distinct context"):
+                MODULE.record_critic_verdict(
+                    fixture.run,
+                    "task-1",
+                    "c002",
+                    "tasks/task-1/critics/c002.md",
+                    "critic-context-1",
+                    "r002",
+                    "e002",
+                    "APPROVE",
+                )
+            write_critic(
+                critic,
+                revised_result,
+                revised_evidence,
+                critic_context="critic-context-2",
+                record_id="c002",
+                artifact_version="r002",
+                evidence_version="e002",
+            )
+            MODULE.record_critic_verdict(
+                fixture.run,
+                "task-1",
+                "c002",
+                "tasks/task-1/critics/c002.md",
+                "critic-context-2",
+                "r002",
+                "e002",
+                "APPROVE",
+            )
             MODULE.transition_run(
                 fixture.run,
                 "INTEGRATING",
-                "all results approved",
+                "corrected result approved",
                 "tasks/task-1/critic.md",
             )
             MODULE.integrate_task(fixture.run, "task-1")
@@ -351,12 +508,12 @@ class GateAndLedgerTests(unittest.TestCase):
             final = fixture.run / "final-verification.md"
             coverage = {
                 "task-1": {
-                    "approval_record_id": "c001",
-                    "artifact_sha256": sha256(result),
-                    "artifact_version": "r001",
+                    "approval_record_id": "c002",
+                    "artifact_sha256": sha256(revised_result),
+                    "artifact_version": "r002",
                     "critic_record_sha256": sha256(critic),
-                    "evidence_tree_sha256": evidence_tree(evidence),
-                    "evidence_version": "e001",
+                    "evidence_tree_sha256": evidence_tree(revised_evidence),
+                    "evidence_version": "e002",
                 }
             }
             final.write_text(
@@ -369,7 +526,7 @@ class GateAndLedgerTests(unittest.TestCase):
 - Plan SHA-256: {sha256(fixture.run / 'plan.md')}
 - Integrated task records: {json.dumps(coverage, separators=(',', ':'), sort_keys=True)}
 - Acceptance criteria and final gate results: PASS
-- Raw verification evidence: tasks/task-1/evidence/e001
+- Raw verification evidence: tasks/task-1/evidence/e001 and tasks/task-1/evidence/e002
 - Cleanup and recovery status: PASS
 - Completed work: task-1
 - Incomplete gates: []
@@ -544,6 +701,199 @@ class GateAndLedgerTests(unittest.TestCase):
             status_path.write_text(json.dumps(status), encoding="utf-8")
             errors = MODULE.validate_run(fixture.run)
             self.assertTrue(any("timestamp" in error for error in errors), errors)
+
+    def test_forged_task_state_owner_revision_and_noncanonical_paths_fail(self) -> None:
+        corruptions = (
+            ("state", "FORGED", "state"),
+            ("owner", "forged-owner", "owner"),
+            ("revision", 999, "revision"),
+        )
+        for field, value, expected in corruptions:
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp:
+                fixture = Fixture(Path(tmp))
+                fixture.to_executing()
+                fixture.add_result()
+                ledger_path = fixture.run / "tasks/task-1/ledger.json"
+                ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+                ledger[field] = value
+                ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+                errors = MODULE.validate_run(fixture.run)
+                self.assertTrue(any(expected in error for error in errors), errors)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Fixture(Path(tmp))
+            fixture.to_executing()
+            fixture.add_result()
+            ledger_path = fixture.run / "tasks/task-1/ledger.json"
+            ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+            ledger["revision_history"][-1]["from"] = "forged-version"
+            ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+            errors = MODULE.validate_run(fixture.run)
+            self.assertTrue(any("revision history" in error for error in errors), errors)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Fixture(Path(tmp))
+            fixture.to_executing()
+            fixture.add_result()
+            ledger_path = fixture.run / "tasks/task-1/ledger.json"
+            ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+            ledger["artifact_versions"][0]["path"] = "tasks/task-1/results/alias.md"
+            alias = fixture.run / "tasks/task-1/results/alias.md"
+            alias.write_bytes((fixture.run / "tasks/task-1/results/r001.md").read_bytes())
+            ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+            self.assertTrue(
+                any("canonical" in error for error in MODULE.validate_run(fixture.run))
+            )
+
+    def test_nested_ownership_boundaries_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Fixture(Path(tmp))
+            fixture.to_executing()
+            ledger_path = fixture.run / "tasks/task-1/ledger.json"
+            ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+            ledger["ownership"] = ["output.txt", "output.txt/generated"]
+            ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+            errors = MODULE.validate_run(fixture.run)
+            self.assertTrue(any("overlap ownership" in error for error in errors), errors)
+
+
+class TransactionalPublicationTests(unittest.TestCase):
+    def test_result_pointer_failure_is_idempotently_retriable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Fixture(Path(tmp))
+            fixture.to_executing()
+            result = fixture.run / "tasks/task-1/results/r001.md"
+            evidence = fixture.run / "tasks/task-1/evidence/e001"
+            write_result(result)
+            write_evidence(evidence)
+            original = MODULE._write_json_atomic
+            failed = False
+
+            def fail_pointer_once(path: Path, data: dict[str, object]) -> None:
+                nonlocal failed
+                if path.name == "result.md" and not failed:
+                    failed = True
+                    raise OSError("injected result pointer failure")
+                original(path, data)
+
+            with mock.patch.object(MODULE, "_write_json_atomic", fail_pointer_once):
+                with self.assertRaisesRegex(OSError, "injected result pointer"):
+                    MODULE.append_task_result(
+                        fixture.run,
+                        "task-1",
+                        "r001",
+                        "tasks/task-1/results/r001.md",
+                        "e001",
+                        "tasks/task-1/evidence/e001",
+                        "worker-context-1",
+                        "initial result",
+                    )
+            self.assertFalse((fixture.run / "tasks/task-1/result.md").exists())
+            ledger = MODULE.append_task_result(
+                fixture.run,
+                "task-1",
+                "r001",
+                "tasks/task-1/results/r001.md",
+                "e001",
+                "tasks/task-1/evidence/e001",
+                "worker-context-1",
+                "initial result",
+            )
+            self.assertEqual(ledger["revision"], 1)
+            self.assertEqual(MODULE.validate_run(fixture.run), [])
+            with self.assertRaisesRegex(ValueError, "different content"):
+                MODULE.append_task_result(
+                    fixture.run,
+                    "task-1",
+                    "r001",
+                    "tasks/task-1/results/r001.md",
+                    "e001",
+                    "tasks/task-1/evidence/e001",
+                    "worker-context-1",
+                    "conflicting retry reason",
+                )
+
+    def test_critic_pointer_failure_is_repairable_from_authoritative_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Fixture(Path(tmp))
+            fixture.to_executing()
+            result, evidence = fixture.add_result()
+            MODULE.transition_run(
+                fixture.run, "CRITICIZING", "ready", "tasks/task-1/result.md"
+            )
+            critic = fixture.run / "tasks/task-1/critics/c001.md"
+            write_critic(critic, result, evidence)
+            original = MODULE._write_json_atomic
+            failed = False
+
+            def fail_pointer_once(path: Path, data: dict[str, object]) -> None:
+                nonlocal failed
+                if path.name == "critic.md" and not failed:
+                    failed = True
+                    raise OSError("injected critic pointer failure")
+                original(path, data)
+
+            with mock.patch.object(MODULE, "_write_json_atomic", fail_pointer_once):
+                with self.assertRaisesRegex(OSError, "injected critic pointer"):
+                    MODULE.record_critic_verdict(
+                        fixture.run,
+                        "task-1",
+                        "c001",
+                        "tasks/task-1/critics/c001.md",
+                        "critic-context-1",
+                        "r001",
+                        "e001",
+                        "APPROVE",
+                    )
+            self.assertFalse((fixture.run / "tasks/task-1/critic.md").exists())
+            self.assertTrue(MODULE.validate_run(fixture.run))
+            ledger = MODULE.record_critic_verdict(
+                fixture.run,
+                "task-1",
+                "c001",
+                "tasks/task-1/critics/c001.md",
+                "critic-context-1",
+                "r001",
+                "e001",
+                "APPROVE",
+            )
+            self.assertEqual(ledger["revision"], 2)
+            self.assertEqual(MODULE.validate_run(fixture.run), [])
+            (fixture.run / "tasks/task-1/critic.md").unlink()
+            self.assertEqual(MODULE.repair_run(fixture.run), [])
+            self.assertEqual(MODULE.validate_run(fixture.run), [])
+
+
+class SchemaCompatibilityTests(unittest.TestCase):
+    def test_unversioned_legacy_run_requires_migration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Fixture(Path(tmp))
+            for name in ("manifest.json", "status.json"):
+                path = fixture.run / name
+                data = json.loads(path.read_text(encoding="utf-8"))
+                data.pop("schema_version")
+                path.write_text(json.dumps(data), encoding="utf-8")
+            errors = MODULE.validate_run(fixture.run)
+            self.assertIn(
+                "unsupported durable schema version 0; migration required",
+                errors,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Fixture(Path(tmp))
+            fixture.to_executing()
+            ledger_path = fixture.run / "tasks/task-1/ledger.json"
+            ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+            ledger.pop("schema_version")
+            ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+            errors = MODULE.validate_run(fixture.run)
+            self.assertTrue(
+                any(
+                    "unsupported durable schema version 0; migration required" in error
+                    for error in errors
+                ),
+                errors,
+            )
 
 
 class ClarificationSchemaTests(unittest.TestCase):
@@ -736,6 +1086,61 @@ class ConcurrencyTests(unittest.TestCase):
 
 
 class RecoverySecurityTests(unittest.TestCase):
+    def test_parent_swap_before_atomic_replace_cannot_write_outside_parent(self) -> None:
+        if not hasattr(os, "symlink"):
+            self.skipTest("symlinks unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            parent = base / "parent"
+            retained = base / "parent-retained"
+            outside = base / "outside"
+            parent.mkdir()
+            outside.mkdir()
+            target = parent / "pointer.json"
+            original_reject = MODULE._reject_reparse
+            parent_checks = 0
+
+            def swap_before_replace(path: Path, label: str) -> None:
+                nonlocal parent_checks
+                if path == parent:
+                    parent_checks += 1
+                    if parent_checks == 2:
+                        parent.rename(retained)
+                        os.symlink(outside, parent, target_is_directory=True)
+                original_reject(path, label)
+
+            with mock.patch.object(MODULE, "_reject_reparse", swap_before_replace):
+                with self.assertRaisesRegex(ValueError, "reparse|identity"):
+                    MODULE._write_bytes_atomic(target, b"trusted")
+            self.assertFalse((outside / target.name).exists())
+
+    def test_parent_swap_between_validation_and_open_fails_closed(self) -> None:
+        if not hasattr(os, "symlink"):
+            self.skipTest("symlinks unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Fixture(Path(tmp))
+            fixture.to_executing()
+            result = fixture.run / "tasks/task-1/results/r001.md"
+            write_result(result)
+            _, validated_path = MODULE._secure_artifact(
+                fixture.run,
+                "tasks/task-1/results/r001.md",
+                "swap probe",
+            )
+            results_dir = result.parent
+            retained = results_dir.with_name("results-retained")
+            results_dir.rename(retained)
+            outside = Path(tmp) / "outside-results"
+            outside.mkdir()
+            (outside / "r001.md").write_text("outside bytes\n", encoding="utf-8")
+            try:
+                os.symlink(outside, results_dir, target_is_directory=True)
+            except OSError as error:
+                retained.rename(results_dir)
+                self.skipTest(f"symlink unavailable: {error}")
+            with self.assertRaisesRegex(ValueError, "reparse|symlink|identity"):
+                MODULE._sha256(validated_path)
+
     def test_symlink_artifact_escape_is_rejected(self) -> None:
         if not hasattr(os, "symlink"):
             self.skipTest("symlinks unavailable")
