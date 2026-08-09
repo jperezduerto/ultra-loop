@@ -106,7 +106,27 @@ class ModelPolicyTests(unittest.TestCase):
         result = select_models("codex", candidates)
         self.assertEqual(result["lead"], "alpha")
         self.assertEqual(result["worker"], "alpha")
+        self.assertEqual(
+            result["lead_reason"],
+            "alpha has the highest quality rank; model-policy-v1 lexical identifier policy broke the quality tie",
+        )
+        self.assertEqual(
+            result["worker_reason"],
+            "alpha has the lowest cost rank; quality ranks tied, so model-policy-v1 lexical identifier policy broke the tie",
+        )
         self.assertFalse(result["uncertainty"])
+
+    def test_preserves_and_compares_arbitrary_precision_integer_ranks(self) -> None:
+        huge = 10**400
+        candidates = [
+            {"id": "quality", "available": True, "quality_rank": huge, "cost_rank": huge, "capabilities": ["reasoning", "coding"]},
+            {"id": "economy", "available": True, "quality_rank": -huge, "cost_rank": -huge, "capabilities": ["reasoning", "coding"]},
+        ]
+        result = select_models("codex", candidates)
+        self.assertEqual(result["lead"], "quality")
+        self.assertEqual(result["worker"], "economy")
+        self.assertEqual(result["normalized_candidates"][0]["quality_rank"], huge)
+        self.assertEqual(result["normalized_candidates"][1]["cost_rank"], -huge)
 
 
 class ModelPolicyFallbackTests(unittest.TestCase):
@@ -188,3 +208,38 @@ class ModelPolicyCliTests(unittest.TestCase):
                 "worker_reason": "worker override lead is available and capable",
             },
         )
+
+    def test_select_command_handles_arbitrary_precision_integer_ranks_without_traceback(self) -> None:
+        huge = 10**400
+        candidates = json.dumps(
+            [
+                {
+                    "id": "wide",
+                    "available": True,
+                    "quality_rank": huge,
+                    "cost_rank": -huge,
+                    "capabilities": ["reasoning", "coding"],
+                }
+            ]
+        )
+        completed = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "select",
+                "--runtime",
+                "codex",
+                "--candidates-json",
+                candidates,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stderr, "")
+        result = json.loads(completed.stdout)
+        self.assertEqual(result["lead"], "wide")
+        self.assertEqual(result["worker"], "wide")
+        self.assertEqual(result["normalized_candidates"][0]["quality_rank"], huge)
+        self.assertEqual(result["normalized_candidates"][0]["cost_rank"], -huge)

@@ -12,6 +12,7 @@ from typing import TypeAlias
 
 Candidate: TypeAlias = dict[str, object]
 POLICY_VERSION = "1.0"
+POLICY_NAME = "model-policy-v1"
 ROLES = ("lead", "worker")
 DEFAULT_REQUIRED_CAPABILITIES = {
     "lead": ("reasoning", "coding"),
@@ -122,13 +123,17 @@ def _normalize_candidates(candidates: list[Candidate]) -> list[Candidate]:
     return normalized
 
 
-def _normalize_rank(candidate: Candidate, identifier: str, field: str) -> float | None:
+def _normalize_rank(candidate: Candidate, identifier: str, field: str) -> int | float | None:
     value = candidate.get(field)
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"candidate {identifier} {field} must be a finite number")
-    return float(value)
+    if isinstance(value, int):
+        return value
+    if not math.isfinite(value):
+        raise ValueError(f"candidate {identifier} {field} must be a finite number")
+    return value
 
 
 def _normalize_requirements(
@@ -197,13 +202,23 @@ def _validate_override(
 def _select_ranked(role: str, eligible: list[Candidate]) -> tuple[Candidate, bool, str]:
     if role == "lead":
         if all(candidate["quality_rank"] is not None for candidate in eligible):
-            selected = min(eligible, key=lambda candidate: (-candidate["quality_rank"], candidate["id"]))
-            return selected, False, f"{selected['id']} has the highest quality rank among available capable models"
+            best_quality = max(candidate["quality_rank"] for candidate in eligible)
+            strongest = [
+                candidate for candidate in eligible if candidate["quality_rank"] == best_quality
+            ]
+            selected = min(strongest, key=lambda candidate: candidate["id"])
+            if len(strongest) == 1:
+                return selected, False, f"{selected['id']} has the highest quality rank among available capable models"
+            return (
+                selected,
+                False,
+                f"{selected['id']} has the highest quality rank; {POLICY_NAME} lexical identifier policy broke the quality tie",
+            )
         selected = min(eligible, key=lambda candidate: candidate["id"])
         return (
             selected,
             True,
-            f"{selected['id']} selected by model-policy-v{POLICY_VERSION} lexical identifier policy because quality_rank metadata is incomplete",
+            f"{selected['id']} selected by {POLICY_NAME} lexical identifier policy because quality_rank metadata is incomplete",
         )
 
     if all(candidate["cost_rank"] is not None for candidate in eligible):
@@ -213,20 +228,30 @@ def _select_ranked(role: str, eligible: list[Candidate]) -> tuple[Candidate, boo
             selected = cheapest[0]
             return selected, False, f"{selected['id']} has the lowest cost rank among available capable models"
         if all(candidate["quality_rank"] is not None for candidate in cheapest):
-            selected = min(cheapest, key=lambda candidate: (-candidate["quality_rank"], candidate["id"]))
-            return selected, False, f"{selected['id']} has the lowest cost rank; highest quality rank broke the cost tie"
+            best_quality = max(candidate["quality_rank"] for candidate in cheapest)
+            strongest = [
+                candidate for candidate in cheapest if candidate["quality_rank"] == best_quality
+            ]
+            selected = min(strongest, key=lambda candidate: candidate["id"])
+            if len(strongest) == 1:
+                return selected, False, f"{selected['id']} has the lowest cost rank; highest quality rank broke the cost tie"
+            return (
+                selected,
+                False,
+                f"{selected['id']} has the lowest cost rank; quality ranks tied, so {POLICY_NAME} lexical identifier policy broke the tie",
+            )
         selected = min(cheapest, key=lambda candidate: candidate["id"])
         return (
             selected,
             True,
-            f"{selected['id']} selected by model-policy-v{POLICY_VERSION} lexical identifier policy because quality_rank metadata is incomplete for the lowest-cost tie",
+            f"{selected['id']} selected by {POLICY_NAME} lexical identifier policy because quality_rank metadata is incomplete for the lowest-cost tie",
         )
 
     selected = min(eligible, key=lambda candidate: candidate["id"])
     return (
         selected,
         True,
-        f"{selected['id']} selected by model-policy-v{POLICY_VERSION} lexical identifier policy because cost_rank metadata is incomplete",
+        f"{selected['id']} selected by {POLICY_NAME} lexical identifier policy because cost_rank metadata is incomplete",
     )
 
 
