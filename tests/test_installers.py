@@ -1258,12 +1258,17 @@ exit $LASTEXITCODE
                 "ULTRA_LOOP_DISPLACED": str(root / "displaced-installer-copy"),
             }
             completed = self.run_bash_source(REPO, root, env=environment)
-            self.assertEqual(89, completed.returncode)
+            self.assertNotEqual(0, completed.returncode)
+            self.assertIn(
+                "Preserving concurrently replaced destination",
+                completed.stderr,
+            )
             self.assertEqual(
                 "concurrent owner",
                 (root / "claude/skills/ultra-loop/concurrent.txt").read_text(encoding="utf-8"),
             )
             backups = list((root / "claude/skills").glob("ultra-loop.backup-*"))
+            self.assertEqual(1, len(backups))
             self.assertEqual("old claude", (backups[0] / "sentinel.txt").read_text(encoding="utf-8"))
 
 
