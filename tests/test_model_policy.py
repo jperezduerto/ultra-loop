@@ -25,11 +25,88 @@ class ModelPolicyTests(unittest.TestCase):
         self.assertEqual(result["lead"], "gpt-5.6-sol")
         self.assertEqual(result["worker"], "gpt-5.6-luna")
 
-    def test_never_selects_unavailable_override(self) -> None:
+    def test_rejects_unavailable_override(self) -> None:
         candidates = [{"id": "sonnet", "available": True, "quality_rank": 80, "cost_rank": 30, "capabilities": ["reasoning", "coding"]}]
-        result = select_models("claude", candidates, {"lead": "opus"})
-        self.assertEqual(result["lead"], "sonnet")
-        self.assertIn("opus unavailable", result["fallbacks"])
+        with self.assertRaisesRegex(ValueError, "lead override 'opus' is unavailable"):
+            select_models("claude", candidates, {"lead": "opus"})
+
+    def test_uses_assignment_capabilities_instead_of_hard_coded_coding(self) -> None:
+        candidates = [
+            {"id": "researcher", "available": True, "quality_rank": 90, "cost_rank": 10, "capabilities": [" Reasoning ", "Research", "research"]},
+            {"id": "coder", "available": True, "quality_rank": 80, "cost_rank": 5, "capabilities": ["reasoning", "coding"]},
+        ]
+        result = select_models(
+            "codex",
+            candidates,
+            required_capabilities={
+                "lead": ["reasoning", "research"],
+                "worker": ["reasoning", "research"],
+            },
+        )
+        self.assertEqual(result["lead"], "researcher")
+        self.assertEqual(result["worker"], "researcher")
+        self.assertEqual(result["normalized_candidates"][0]["capabilities"], ["reasoning", "research"])
+
+    def test_rejects_override_without_assignment_capability(self) -> None:
+        candidates = [{"id": "coder", "available": True, "quality_rank": 80, "cost_rank": 30, "capabilities": ["reasoning", "coding"]}]
+        with self.assertRaisesRegex(ValueError, "worker override 'coder' lacks required capabilities: documentation"):
+            select_models(
+                "codex",
+                candidates,
+                {"worker": "coder"},
+                {"worker": ["reasoning", "documentation"]},
+            )
+
+    def test_rejects_unknown_runtime(self) -> None:
+        with self.assertRaisesRegex(ValueError, "unsupported runtime: other"):
+            select_models("other", [])
+
+    def test_rejects_invalid_inventory_identifiers_ranks_and_duplicates(self) -> None:
+        cases = [
+            ([{"id": " ", "available": True, "capabilities": ["reasoning"]}], "candidate 0 id must be a non-empty string"),
+            ([{"id": "one", "available": "yes", "capabilities": ["reasoning"]}], "candidate one available must be a boolean"),
+            ([{"id": "one", "available": True, "capabilities": ["reasoning"], "quality_rank": float("nan")}], "candidate one quality_rank must be a finite number"),
+            ([{"id": "one", "available": True, "capabilities": ["reasoning"], "cost_rank": float("inf")}], "candidate one cost_rank must be a finite number"),
+            ([{"id": "one", "available": True, "capabilities": ["reasoning"]}, {"id": " one ", "available": False, "capabilities": ["reasoning"]}], "duplicate candidate id: one"),
+        ]
+        for candidates, message in cases:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                select_models("codex", candidates)
+
+    def test_missing_rank_uses_documented_tie_policy_and_marks_only_lead_uncertain(self) -> None:
+        candidates = [
+            {"id": "zeta", "available": True, "cost_rank": 20, "capabilities": ["reasoning", "coding"]},
+            {"id": "alpha", "available": True, "cost_rank": 10, "capabilities": ["reasoning", "coding"]},
+        ]
+        result = select_models("codex", candidates)
+        self.assertEqual(result["lead"], "alpha")
+        self.assertEqual(result["worker"], "alpha")
+        self.assertTrue(result["role_uncertainty"]["lead"])
+        self.assertFalse(result["role_uncertainty"]["worker"])
+        self.assertIn("policy", result["lead_reason"])
+        self.assertIn("lowest cost rank", result["worker_reason"])
+
+    def test_partial_cost_rank_marks_only_worker_uncertain(self) -> None:
+        candidates = [
+            {"id": "zeta", "available": True, "quality_rank": 90, "cost_rank": 1, "capabilities": ["reasoning", "coding"]},
+            {"id": "alpha", "available": True, "quality_rank": 80, "capabilities": ["reasoning", "coding"]},
+        ]
+        result = select_models("codex", candidates)
+        self.assertEqual(result["lead"], "zeta")
+        self.assertEqual(result["worker"], "alpha")
+        self.assertFalse(result["role_uncertainty"]["lead"])
+        self.assertTrue(result["role_uncertainty"]["worker"])
+        self.assertIn("policy", result["worker_reason"])
+
+    def test_deterministically_breaks_complete_rank_ties_by_normalized_identifier(self) -> None:
+        candidates = [
+            {"id": "zeta", "available": True, "quality_rank": 80, "cost_rank": 10, "capabilities": ["reasoning", "coding"]},
+            {"id": "alpha", "available": True, "quality_rank": 80, "cost_rank": 10, "capabilities": ["reasoning", "coding"]},
+        ]
+        result = select_models("codex", candidates)
+        self.assertEqual(result["lead"], "alpha")
+        self.assertEqual(result["worker"], "alpha")
+        self.assertFalse(result["uncertainty"])
 
 
 class ModelPolicyFallbackTests(unittest.TestCase):
@@ -95,6 +172,17 @@ class ModelPolicyCliTests(unittest.TestCase):
                 "fallbacks": [],
                 "lead": "lead",
                 "lead_reason": "lead has the highest quality rank among available capable models",
+                "normalized_candidates": [
+                    {"available": True, "capabilities": ["reasoning", "coding"], "cost_rank": 40.0, "id": "lead", "quality_rank": 90.0},
+                    {"available": True, "capabilities": ["reasoning", "coding"], "cost_rank": 10.0, "id": "worker", "quality_rank": 70.0},
+                ],
+                "policy_version": "1.0",
+                "raw_inventory": [
+                    {"id": "lead", "available": True, "quality_rank": 90, "cost_rank": 40, "capabilities": ["reasoning", "coding"]},
+                    {"id": "worker", "available": True, "quality_rank": 70, "cost_rank": 10, "capabilities": ["reasoning", "coding"]},
+                ],
+                "required_capabilities": {"lead": ["reasoning", "coding"], "worker": ["reasoning", "coding"]},
+                "role_uncertainty": {"lead": False, "worker": False},
                 "uncertainty": False,
                 "worker": "lead",
                 "worker_reason": "worker override lead is available and capable",
