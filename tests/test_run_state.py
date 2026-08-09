@@ -16,6 +16,8 @@ sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
 create_run = MODULE.create_run
 load_status = MODULE.load_status
+answer_clarification = MODULE.answer_clarification
+record_clarification = MODULE.record_clarification
 transition_run = MODULE.transition_run
 validate_run = MODULE.validate_run
 
@@ -105,6 +107,19 @@ class RunStateTransitionTests(unittest.TestCase):
         (run / "status.json").write_text("[]\n", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "status must be a JSON object"):
             transition_run(run, "INTERROGATING", "recover corrupt status")
+
+    def test_malformed_scalar_pending_clarification_blocks_transition_without_mutation(self) -> None:
+        run = self.make_run()
+        status_path = run / "status.json"
+        status = load_status(run)
+        status["pending_clarification"] = "CORRUPT"
+        status_path.write_text(json.dumps(status), encoding="utf-8")
+        before = status_path.read_bytes()
+
+        with self.assertRaisesRegex(ValueError, "pending clarification"):
+            transition_run(run, "INTERROGATING", "must fail closed")
+
+        self.assertEqual(status_path.read_bytes(), before)
 
     def test_initial_clarification_is_durable_and_blocks_forward_transition(self) -> None:
         run = self.make_run()
@@ -213,6 +228,35 @@ class RunStateTransitionTests(unittest.TestCase):
         self.assertEqual(record["answer_provenance"], "Task 7 simulated user answer fixture")
         self.assertEqual(record["answer_sha256"], sha256(answer))
         self.assertEqual(validate_run(run), [])
+
+    def test_corrupt_pending_origin_cannot_be_answered_or_mutate_status(self) -> None:
+        run = self.make_run()
+        transition_run(run, "INTERROGATING", "start requirements discovery")
+        packet = run / "clarifications" / "q001.md"
+        write_clarification_packet(packet)
+        record_clarification(
+            run,
+            "clarifications/q001.md",
+            "INTERROGATING",
+            "interrogator-context-003",
+            "Spawn a fresh interrogator with the bound packet and requirements.",
+        )
+        answer = run / "clarifications" / "q001-answer.md"
+        answer.write_text("# Clarification Answer\n\nUse schema v2.\n", encoding="utf-8")
+        status_path = run / "status.json"
+        status = load_status(run)
+        status["pending_clarification"]["origin_stage"] = "CORRUPT"
+        status_path.write_text(json.dumps(status), encoding="utf-8")
+        before = status_path.read_bytes()
+
+        with self.assertRaisesRegex(ValueError, "invalid origin stage"):
+            answer_clarification(
+                run,
+                "clarifications/q001-answer.md",
+                "Task 7 simulated fixture",
+            )
+
+        self.assertEqual(status_path.read_bytes(), before)
 
 
 class RunStateValidationTests(unittest.TestCase):
@@ -329,6 +373,57 @@ class RunStateValidationTests(unittest.TestCase):
                 "pending clarification packet digest does not match",
                 validate_run(run),
             )
+
+    def test_validate_run_rejects_every_corrupt_resolved_clarification_field(self) -> None:
+        corruptions = {
+            "clarification_id": ("", "clarification id must be non-empty"),
+            "origin_stage": ([], "invalid origin stage"),
+            "interrogator_context_id": ([], "invalid interrogator context id"),
+            "fresh_context_recovery": ("", "fresh-context recovery strategy"),
+            "packet": ("../outside.md", "safe run-relative path"),
+            "packet_sha256": ("0" * 64, "clarification packet digest does not match"),
+            "answer_artifact": ("../answer.md", "safe run-relative path"),
+            "answer_sha256": ("0" * 64, "clarification answer artifact digest does not match"),
+            "answer_provenance": ("", "no answer provenance"),
+            "recorded_at": ("not-a-timestamp", "invalid recorded_at"),
+            "resolved_at": ("not-a-timestamp", "invalid resolved_at"),
+        }
+        for field, (value, expected) in corruptions.items():
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp:
+                run = self.make_run(Path(tmp))
+                for state in ("INTERROGATING", "SPECIFYING", "PLANNING"):
+                    transition_run(run, state, f"enter {state}")
+                packet = run / "clarifications" / "q001.md"
+                write_clarification_packet(packet)
+                record_clarification(
+                    run,
+                    "clarifications/q001.md",
+                    "PLANNING",
+                    "interrogator-context-004",
+                    "Spawn a fresh interrogator with the bound planning packet.",
+                )
+                answer = run / "clarifications" / "q001-answer.md"
+                answer.write_text(
+                    "# Clarification Answer\n\nUse schema v2.\n", encoding="utf-8"
+                )
+                answer_clarification(
+                    run,
+                    "clarifications/q001-answer.md",
+                    "Task 7 simulated fixture",
+                )
+                status_path = run / "status.json"
+                status = load_status(run)
+                status["clarification_history"][0][field] = value
+                status_path.write_text(json.dumps(status), encoding="utf-8")
+                before = status_path.read_bytes()
+
+                self.assertTrue(
+                    any(expected in error for error in validate_run(run)),
+                    validate_run(run),
+                )
+                with self.assertRaisesRegex(ValueError, "clarification history"):
+                    transition_run(run, "SPECIFYING", "must fail closed")
+                self.assertEqual(status_path.read_bytes(), before)
 
     def test_cli_returns_json_and_documented_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

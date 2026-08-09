@@ -29,7 +29,7 @@ python scripts/run_state.py validate --run-dir <run-dir>
 
 | From | Advance only when |
 |---|---|
-| `INTERROGATING` | Broad read-only discovery is complete or a precise user question is necessary. |
+| `INTERROGATING` | Broad read-only discovery is complete, no necessary question remains unanswered, and no `pending_clarification` exists. A necessary question stays in `INTERROGATING` with its authoritative pending record; it is not an advance condition. |
 | `SPECIFYING` | The requirements version records What, Why, How, sources, acceptance evidence, and no remaining unknowns. |
 | `PLANNING` | Dependencies, authority, ownership, critics, integration order, and verifiable gates are complete. |
 | `EXECUTING` | Each bounded assignment has an owner, allowed inputs, deliverables, gates, evidence, and safety limits. |
