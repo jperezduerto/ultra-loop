@@ -17,17 +17,37 @@ It adds verified completion, interrogation, planning clarification, durable stat
 
 ```mermaid
 flowchart TB
-    U[User task] --> I[Lead Interrogator]
+    U[User task] --> I["Lead Interrogator<br/>Higher-cost lead model"]
     I --> R[Clear requirements]
-    R --> O[Lead Orchestrator]
-    O --> W[Worker executes a bounded task]
-    W --> C[Fresh independent Critic]
-    C -->|APPROVE| G[Orchestrator integrates approved work]
-    C -->|REVISE| W
+    R --> O["Lead Orchestrator<br/>Higher-cost lead model"]
+
+    subgraph P["Parallel task lanes — scale as needed"]
+        direction LR
+        W1["Worker 1<br/>Economical capable model"] --> C1["Critic 1<br/>Economical capable model"]
+        W2["Worker 2<br/>Economical capable model"] --> C2["Critic 2<br/>Economical capable model"]
+        WN["Worker N<br/>Economical capable model"] --> CN["Critic N<br/>Economical capable model"]
+    end
+
+    O --> W1
+    O --> W2
+    O --> WN
+    C1 -.->|REVISE| W1
+    C2 -.->|REVISE| W2
+    CN -.->|REVISE| WN
+    C1 -->|APPROVE| G["Lead Orchestrator integrates approved work<br/>Higher-cost lead model"]
+    C2 -->|APPROVE| G
+    CN -->|APPROVE| G
     O -->|Missing information| I
-    G --> F{Final verification}
+    G --> F{"Final verification<br/>Higher-cost lead model"}
     F -->|Every gate passes| V[VERIFIED]
     F -->|A required gate cannot complete| B[BLOCKED]
+
+    classDef lead fill:#ede9fe,stroke:#7c3aed,stroke-width:2px,color:#3b0764
+    classDef economy fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    classDef neutral fill:#f8fafc,stroke:#64748b,stroke-width:1px,color:#0f172a
+    class I,O,G,F lead
+    class W1,W2,WN,C1,C2,CN economy
+    class U,R,V,B neutral
 ```
 
 The terminal verdict is exactly `VERIFIED` when every required gate has direct evidence, or `BLOCKED` when a required gate cannot be completed. Neither a partial test run nor an unavailable check is an approval.
