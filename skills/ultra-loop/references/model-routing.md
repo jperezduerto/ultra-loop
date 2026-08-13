@@ -13,12 +13,12 @@ Favor the strongest available reasoning/task-performance model for lead roles. F
 
 ## Hermes model tiers
 
-Hermes is provider-agnostic and exposes a configurable model inventory rather than fixed host models. On the `hermes` runtime, resolve two explicit tiers and present them as the lead/worker choice:
+Hermes is provider-agnostic and exposes a configurable model inventory rather than fixed host models. On the `hermes` runtime, resolve two explicit tiers:
 
 - The **lead tier** maps to the `lead` role and is the high-reasoning, higher-cost model for the interrogator, orchestrator, integration, and final verification.
 - The **worker tier** maps to the `worker` role and is the economical, lower-cost capable model for workers and critics.
 
-Build candidates from the models the current Hermes configuration exposes (the active default model, any delegation override, and the configured provider's exposed model list) and run the selector with `--runtime hermes`. Offer the user concrete tier options from that inventory instead of assuming a single model. When inventory is absent, the Hermes fallback is the delegation default with `uncertainty: true`; Hermes has no rolling alias fallback.
+Build candidates from the models the current Hermes configuration exposes (the active default model, any delegation override, and the configured provider's exposed model list) and run the selector with `--runtime hermes`. Honor an explicit per-run tier override; otherwise select both tiers deterministically and continue without asking the user to choose. When inventory is absent, the Hermes fallback is the delegation default with `uncertainty: true`; Hermes has no rolling alias fallback.
 
 
 ## Capability and rank policy

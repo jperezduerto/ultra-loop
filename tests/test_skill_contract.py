@@ -255,6 +255,38 @@ SOFTWARE."""
         self.assertIn("PLANNING -> CLARIFYING -> INTERROGATING", data)
         self.assertIn("CRITICIZING -> REVISING -> CRITICIZING", data)
 
+    def test_post_interrogation_autonomy_is_the_default(self) -> None:
+        """Routine implementation choices and recoverable failures must not interrupt the user."""
+        skill = SKILL_MD.read_text(encoding="utf-8")
+        protocol = _read("references/protocol.md")
+        roles = _read("references/roles.md")
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+
+        for text in (skill, protocol, readme):
+            self.assertIn("autonomy lock", text.lower())
+            self.assertIn("material stopper", text.lower())
+        self.assertIn("silence is the default", skill)
+        self.assertIn("resolution ladder", protocol)
+        self.assertIn("every independent ready task", protocol)
+        self.assertIn("Workers never ask the user", roles)
+        self.assertIn("without asking the user", protocol)
+
+    def test_planning_clarification_is_decision_ready_and_exceptional(self) -> None:
+        """Late questions require evidence, attempted alternatives, impact, and a recommendation."""
+        schemas = _read("references/schemas.md")
+        protocol = _read("references/protocol.md")
+        for phrase in (
+            "material-stopper test",
+            "impact of guessing or delay",
+            "attempted alternatives with outcomes",
+            "bounded options, consequences, and the recommended default",
+            "without breaking durable schema version 1",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, schemas)
+        self.assertIn("one decision-ready request", protocol)
+        self.assertIn("not a material stopper", protocol)
+
     def test_worker_cannot_self_approve(self) -> None:
         data = (SKILL / "references" / "roles.md").read_text(encoding="utf-8")
         self.assertIn("A worker cannot approve its own assignment", data)
