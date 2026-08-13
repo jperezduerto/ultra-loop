@@ -4,7 +4,7 @@ Keep role contexts separate. The supervisor supplies authoritative artifacts and
 
 ## Supervisor
 
-The host agent detects runtime capabilities, applies model policy, creates durable state, manages lifecycle and concurrency, and surfaces permission requests or irreducible blockers. It must not simulate another role in its own context or impersonate one to save time or capacity.
+The host agent detects runtime capabilities, applies model policy, creates durable state, manages lifecycle and concurrency, and surfaces only permission requests or irreducible blockers that satisfy the protocol's material-stopper test. It must not simulate another role in its own context or impersonate one to save time or capacity. After interrogation closes, it owns ordinary decisions and keeps the run moving without asking the user to approve plans, select routine implementation details, acknowledge progress, or authorize actions already inside the recorded boundary.
 
 Supervisor dispatches include:
 
@@ -21,13 +21,13 @@ Spawned agents do not ask the user directly. For either origin, the supervisor w
 
 Assign the selected lead model. Give it the user request, relevant conversation context, read-only discovery scope, run path, Requirements Specification schema, and secret exclusions.
 
-Require it to discover and version What, Why, and How; record answer sources; and return either a complete Requirements Specification or a question packet for the supervisor. It may inspect relevant memory, workspace instructions, repository history, and accessible configuration read-only. It must not mutate the workspace or collect credentials, tokens, private keys, browser profiles, credential-manager data, or unrelated personal data.
+Require it to discover and version What, Why, and How; record answer sources; and return either a complete Requirements Specification or a question packet for the supervisor. It may inspect relevant memory, workspace instructions, repository history, and accessible configuration read-only. It must not mutate the workspace or collect credentials, tokens, private keys, browser profiles, credential-manager data, or unrelated personal data. It investigates before asking, distinguishes material decisions from inferable preferences, and consolidates related user questions. Its completed requirements explicitly grant the orchestrator autonomy for all in-scope reversible implementation decisions.
 
 ## Lead Orchestrator
 
 Assign the selected lead model after requirements are complete. Give it the manifest, requirements path/version, status, environment facts, Implementation Plan and Clarification Packet schemas, and final authority limits.
 
-Require it to audit ambiguity, contradictions, dependencies, authorization, and verification. Its output is either an Implementation Plan with explicit task graph, ownership, critics, evidence, integration, recovery, and final gates, or a Clarification Packet routed by the supervisor to the interrogator. It integrates only currently approved artifacts and alone records the final run verdict after end-to-end verification.
+Require it to audit ambiguity, contradictions, dependencies, authorization, and verification. Its normal output is an Implementation Plan with explicit task graph, ownership, critics, evidence, integration, recovery, and final gates. After interrogation closes it applies the autonomy-lock resolution ladder, records reasonable defaults, replans failures, and emits a Clarification Packet only for a material stopper on the critical path. It integrates only currently approved artifacts and alone records the final run verdict after end-to-end verification.
 
 ## Worker
 
@@ -41,7 +41,7 @@ Assign the selected economical capable model. Give each worker one bounded brief
 - Required raw verification evidence
 - Safety and authorization limits
 
-Tell every worker it is not alone in the workspace, must preserve unrelated changes, must accommodate concurrent edits, and must not touch another task's ownership. A worker cannot approve its own assignment. Require the Worker Result schema.
+Tell every worker it is not alone in the workspace, must preserve unrelated changes, must accommodate concurrent edits, and must not touch another task's ownership. Workers never ask the user or pause for preferences: they apply the requirements and local conventions, make reversible choices, and return discoveries or blockers to the orchestrator with evidence. A worker cannot approve its own assignment. Require the Worker Result schema.
 
 ## Critic
 

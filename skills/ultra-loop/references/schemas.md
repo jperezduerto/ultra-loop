@@ -62,7 +62,7 @@ After the interrogator writes a complete new requirements revision, the answer a
 }
 ```
 
-Blank values, extra fields, wrong directories, packet-as-answer substitutions, duplicate/spoofed fields, and stale requirements bindings are invalid.
+For planning-origin packets, `missing_input` must identify the material decision or user-only action; `why_blocked` must state why the issue passes the material-stopper test and the impact of guessing or delay; `searched` must include both sources inspected and attempted alternatives with outcomes; and `answer_shape` must present bounded options, consequences, and the recommended default. This makes the existing schema decision-ready without breaking durable schema version 1. Interrogation-origin packets may have no attempted alternative, but must still explain why the answer is material. Blank values, extra fields, wrong directories, packet-as-answer substitutions, duplicate/spoofed fields, and stale requirements bindings are invalid.
 
 ## Durable clarification state
 

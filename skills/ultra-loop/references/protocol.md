@@ -15,7 +15,7 @@ CRITICIZING -> INTEGRATING -> VERIFYING -> VERIFIED
 any nonterminal state -> BLOCKED
 ```
 
-The mandatory backward edges are `PLANNING -> CLARIFYING -> INTERROGATING` and `CRITICIZING -> REVISING -> CRITICIZING`. Do not skip them by silently guessing a planning input or accepting an unreviewed revision.
+The mandatory backward edges are `PLANNING -> CLARIFYING -> INTERROGATING` and `CRITICIZING -> REVISING -> CRITICIZING`. The planning clarification edge is exceptional after interrogation closes: use it only for a material stopper, never for an ordinary implementation choice. Do not accept an unreviewed revision or silently guess a material business, safety, or authorization decision.
 
 Use the state CLI from the skill directory:
 
@@ -46,11 +46,34 @@ python scripts/run_state.py repair --run-dir <run-dir>
 
 A critic approval is bound to the reviewed artifact and evidence version. Any change to either invalidates the approval; return the new version to a newly spawned critic before integration.
 
+## Autonomy lock and material stoppers
+
+When `Remaining unknowns: []` is bound and the run leaves interrogation, the autonomy lock engages. The supervisor and all delegated roles continue without user interaction until final verification unless progress requires a material decision or action that only the user can supply.
+
+Use this resolution ladder before considering a question:
+
+1. Inspect the requirements, prior answers, repository instructions, code, tests, history, accessible configuration, and other authorized sources.
+2. Infer the answer when one option is clearly implied by those sources.
+3. Choose the safest reversible in-scope default when multiple choices have equivalent acceptance impact; record the assumption, rationale, affected task, and rollback path in the plan or result evidence.
+4. For a fixable failure, debug, revise, decompose, reassign, change tools, or try a bounded alternative. A worker or critic may return a local blocker to the orchestrator, but the orchestrator must exhaust reasonable in-scope recovery before escalating it to the user.
+5. Ask the user only if the unresolved issue meets the material-stopper test below.
+
+An issue is a **material stopper** only when all are true:
+
+- progress on a required acceptance gate cannot continue safely or honestly;
+- authorized discovery and reasonable in-scope alternatives have been attempted or ruled out with evidence;
+- guessing could cause an irreversible or high-impact outcome, violate authorization/safety/privacy, select between materially different product or business outcomes, incur unapproved cost or external commitment, or the user alone must provide access/action to an unavailable required dependency; and
+- no useful independent task can continue before the answer or action arrives.
+
+The following are not material stoppers while a safe recovery exists: naming, formatting, code organization, library choice within existing constraints, reversible implementation details, optional enhancements, worker/critic disagreement, test or lint failures, merge conflicts, transient tool failures, missing preferred tools, model-tier preferences without an explicit override, or choices already governed by project conventions.
+
+If some tasks can continue, persist the issue as a blocked dependency, execute every independent ready task, and surface a question only when the blocked item reaches the critical path. A material-stopper packet must be decision-ready: include direct evidence, sources searched, alternatives attempted, exact impact of delay or guessing, bounded options, and the orchestrator's recommended default. Ask one consolidated question, not a stream of speculative follow-ups.
+
 ## Clarification loop
 
 If the interrogator discovers a necessary user question before requirements are complete, write the closed JSON packet at `clarifications/<id>.json`, then use `run_state.py clarify` with origin `INTERROGATING`. This atomically binds the packet identity, canonical path, digest, origin stage, interrogator context identity when available, and a self-contained fresh-context recovery strategy in `status.json`. The lifecycle state remains `INTERROGATING`, but the durable pending record prevents forward transitions. Surface the question and wait.
 
-When a planning dependency is unresolved, the orchestrator writes `clarifications/<id>.json` using the exact Clarification Packet schema and returns it through the supervisor to the interrogator. The interrogator first investigates allowed read-only sources. If a user decision remains necessary, the interrogator returns the question packet to the supervisor. The supervisor persists the packet by invoking `run_state.py clarify` with origin `PLANNING`; the atomic operation records the recovery fields and `PLANNING -> CLARIFYING`. It then surfaces the question to the user and waits for the user's answer while the run remains `CLARIFYING`.
+When a planning dependency is unresolved, the orchestrator first applies the autonomy-lock resolution ladder. If the issue is not a material stopper, it records the autonomous decision or recovery and continues. If it is a material stopper on the critical path, the orchestrator writes `clarifications/<id>.json` using the exact Clarification Packet schema and returns it through the supervisor to the interrogator. The interrogator validates the stopper test and investigates allowed read-only sources. Only if a user decision remains necessary, the interrogator returns the question packet to the supervisor. The supervisor persists the packet by invoking `run_state.py clarify` with origin `PLANNING`; the atomic operation records the recovery fields and `PLANNING -> CLARIFYING`. It then surfaces the question to the user as one decision-ready request and waits for the user's answer while the run remains `CLARIFYING`.
 
 After either kind of answer, the interrogator first writes the resulting complete requirements revision. Then write `clarifications/<id>-answer.json` with the answer, exact provenance, and resulting `requirements.md` revision/path/SHA-256 binding; invoke `run_state.py answer-clarification` with the same provenance. The operation verifies the unchanged packet and requirements digests, appends all identities and digests to clarification history, clears `pending_clarification`, and, for a planning-origin question, atomically records `CLARIFYING -> INTERROGATING`. The supervisor may reactivate the orchestrator only with that bound requirements revision. Repeat this relay until `Remaining unknowns` is empty. A surfaced question awaiting an answer is not `BLOCKED`; use terminal `BLOCKED` only when the user relay, required authority, or external dependency is concretely unavailable, and preserve diagnostic evidence.
 
@@ -58,7 +81,7 @@ The durable answer provenance is the audit authority. After persistence, the sup
 
 ## Criticism loop
 
-Give the critic authoritative paths and versions, not only the worker's summary. `REVISE` returns specific gate failures to a worker and the worker emits a new immutable result/evidence version. For every new artifact or evidence version, spawn a new fresh critic context; never continue or reuse the prior critic context. Each approval covers one exact artifact and evidence version, and any later change invalidates it. After materially equivalent failures, the orchestrator must change strategy rather than repeat the same attempt. `BLOCKED` identifies the external dependency or missing authority and the smallest action that can resume work.
+Give the critic authoritative paths and versions, not only the worker's summary. `REVISE` returns specific gate failures to a worker and the worker emits a new immutable result/evidence version without asking the user. For every new artifact or evidence version, spawn a new fresh critic context; never continue or reuse the prior critic context. Each approval covers one exact artifact and evidence version, and any later change invalidates it. After materially equivalent failures, the orchestrator must change strategy rather than repeat the same attempt. A task-local `BLOCKED` verdict identifies the external dependency or missing authority and the smallest action that can resume work; it reaches the user only after the orchestrator applies the material-stopper test and completes all independent work.
 
 ## Per-task ledger updates
 

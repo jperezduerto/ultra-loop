@@ -52,6 +52,8 @@ flowchart TB
 
 The terminal verdict is exactly `VERIFIED` when every required gate has direct evidence, or `BLOCKED` when a required gate cannot be completed. Neither a partial test run nor an unavailable check is an approval.
 
+Interrogation is the normal place for user questions. Once the requirements are complete, Ultra Loop enters an autonomy lock: it plans, implements, debugs, revises, integrates, and verifies independently. It does not ask for routine preferences or confirmation. It returns to the user only for a material stopper: a critical-path decision or action that cannot be safely inferred, cannot be resolved through authorized discovery or reasonable alternatives, and would otherwise risk a materially different outcome, an authorization/safety violation, irreversible impact, unapproved external commitment, or an unavailable dependency only the user can unlock.
+
 ## Supported hosts
 
 Ultra Loop installs as a portable skill for three hosts:
@@ -156,7 +158,7 @@ Ultra Loop uses the host-visible model inventory as the authority. When exact in
 
 When Claude's inventory is opaque, Ultra Loop may use the rolling `opus` alias for lead roles and the rolling `sonnet` alias for worker and critic roles. It records those aliases, their fallback rationale, and `uncertainty: true`; it does not infer a dated model behind either alias. When a known inventory has no available capable model, Ultra Loop uses the host default with `uncertainty: true`. For Codex, that same fallback also applies when inventory is absent: it omits an explicit model override and uses the Codex host default. `host-default` is not a model identifier and is never passed as an override.
 
-On Hermes, Ultra Loop resolves two explicit model tiers from the configured inventory instead of assuming one fixed model, and presents them as options:
+On Hermes, Ultra Loop resolves two explicit model tiers from the configured inventory instead of assuming one fixed model. It honors explicit overrides; otherwise it selects deterministically without interrupting the run for a preference:
 
 - The **lead tier** (high-reasoning, higher-cost model) runs the lead interrogator, lead orchestrator, integration, and final verification.
 - The **worker tier** (economical, lower-cost capable model) runs workers and critics.
